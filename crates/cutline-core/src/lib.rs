@@ -17,10 +17,10 @@ pub use project::{
     serialize_project, validate_project_params,
 };
 pub use timeline::{
-    add_clip_to_track, add_media_asset, add_track, delete_clip, duplicate_clip, frame_duration_ms,
-    move_clip, quantize_to_frame, set_asset_waveform_peaks, set_clip_speed, snap_time, split_clip,
-    toggle_track_mute, total_timeline_duration_ms, trim_clip, EditFeedback, ProjectHistory,
-    SnapResult, SnapTarget, TrimEdge, MAX_HISTORY_STEPS,
+    add_clip_to_track, add_media_asset, add_track, delete_clip, delete_track, duplicate_clip,
+    frame_duration_ms, move_clip, quantize_to_frame, set_asset_waveform_peaks, set_clip_speed,
+    snap_time, split_clip, toggle_track_mute, total_timeline_duration_ms, trim_clip, EditFeedback,
+    ProjectHistory, SnapResult, SnapTarget, TrimEdge, MAX_HISTORY_STEPS,
 };
 
 #[cfg(test)]
@@ -620,5 +620,49 @@ mod tests {
 
         assert!(toggle_track_mute(&mut project, &a2).unwrap());
         assert!(!toggle_track_mute(&mut project, &a2).unwrap());
+    }
+
+    #[test]
+    fn delete_track_enforces_minimum_one_per_kind_and_supports_undo() {
+        let (mut project, video_asset, audio_asset) = test_project_with_video_and_audio_assets();
+        let v1 = project.tracks[0].id.clone();
+        let a1 = project.tracks[1].id.clone();
+
+        // Cannot delete the only Video or Audio track.
+        assert_eq!(
+            delete_track(&mut project, &v1),
+            Err(CoreError::CannotDeleteLastTrack {
+                kind: TrackKind::Video
+            })
+        );
+        assert_eq!(
+            delete_track(&mut project, &a1),
+            Err(CoreError::CannotDeleteLastTrack {
+                kind: TrackKind::Audio
+            })
+        );
+
+        let v2 = add_track(&mut project, TrackKind::Video);
+        let a2 = add_track(&mut project, TrackKind::Audio);
+        let clip_on_v2 =
+            add_clip_to_track(&mut project, &v2, &video_asset, Some(0), 0, 2000, 1.0).unwrap();
+        let _clip_on_a2 =
+            add_clip_to_track(&mut project, &a2, &audio_asset, Some(0), 0, 2000, 1.0).unwrap();
+
+        let mut history = ProjectHistory::new();
+        history.push_snapshot(project.clone());
+        delete_track(&mut project, &v2).unwrap();
+        assert_eq!(project.tracks.len(), 3);
+        assert!(project.tracks.iter().all(|t| t.id != v2));
+
+        // Undo restores the deleted track together with its clips.
+        assert!(history.undo(&mut project));
+        assert_eq!(project.tracks.len(), 4);
+        let restored_v2 = project.tracks.iter().find(|t| t.id == v2).unwrap();
+        assert_eq!(restored_v2.clips.len(), 1);
+        assert_eq!(restored_v2.clips[0].id, clip_on_v2);
+
+        delete_track(&mut project, &a2).unwrap();
+        assert_eq!(project.tracks.len(), 3);
     }
 }

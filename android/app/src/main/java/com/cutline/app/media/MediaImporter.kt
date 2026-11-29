@@ -64,10 +64,11 @@ class MediaImporter(context: Context) {
                     focus = beatFocus,
                     peaksPerSecond = WAVEFORM_PEAKS_PER_SECOND,
                 )
-                val durationMs = if (analysis.durationMs > 0uL) {
-                    analysis.durationMs
-                } else {
-                    metadata.durationMs
+                val durationMs = when {
+                    analysis.durationMs > 0uL && metadata.durationMs > 0uL ->
+                        minOf(analysis.durationMs, metadata.durationMs)
+                    analysis.durationMs > 0uL -> analysis.durationMs
+                    else -> metadata.durationMs
                 }
                 ImportedMedia(
                     kind = kind,

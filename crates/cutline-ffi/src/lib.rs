@@ -5,13 +5,14 @@ use cutline_audio::{analyze_audio, AudioAnalysis, AudioError, BeatFocus, BeatMar
 use cutline_core::{
     add_clip_to_track, add_media_asset as core_add_media_asset, add_track as core_add_track,
     core_version as core_crate_version, create_project, delete_clip as core_delete_clip,
-    deserialize_project, duplicate_clip as core_duplicate_clip, move_clip as core_move_clip,
-    recommended_bitrate_kbps, serialize_project, set_asset_waveform_peaks as core_set_waveform,
-    set_clip_speed as core_set_clip_speed, split_clip as core_split_clip,
-    toggle_track_mute as core_toggle_track_mute, total_timeline_duration_ms,
-    trim_clip as core_trim_clip, BitrateMode, CoreError, EditFeedback, ExportConfig, ExportFormat,
-    MediaAsset, MediaKind, Project, ProjectHistory, ProxyConfig, ProxyQuality, ProxyResolution,
-    Resolution, ResolutionPresetSpec, TimelineClip, Track, TrackKind, TrimEdge, VideoCodec,
+    delete_track as core_delete_track, deserialize_project, duplicate_clip as core_duplicate_clip,
+    move_clip as core_move_clip, recommended_bitrate_kbps, serialize_project,
+    set_asset_waveform_peaks as core_set_waveform, set_clip_speed as core_set_clip_speed,
+    split_clip as core_split_clip, toggle_track_mute as core_toggle_track_mute,
+    total_timeline_duration_ms, trim_clip as core_trim_clip, BitrateMode, CoreError, EditFeedback,
+    ExportConfig, ExportFormat, MediaAsset, MediaKind, Project, ProjectHistory, ProxyConfig,
+    ProxyQuality, ProxyResolution, Resolution, ResolutionPresetSpec, TimelineClip, Track,
+    TrackKind, TrimEdge, VideoCodec,
 };
 
 uniffi::setup_scaffolding!();
@@ -747,6 +748,15 @@ impl EditorSession {
         Ok(muted)
     }
 
+    /// Deletes an additional track (requires keeping at least one Video and one Audio track).
+    pub fn delete_track(&self, track_id: String) -> Result<(), FfiError> {
+        let mut guard = self.lock_inner();
+        let snapshot = guard.project.clone();
+        core_delete_track(&mut guard.project, &track_id)?;
+        guard.history.push_snapshot(snapshot);
+        Ok(())
+    }
+
     /// Adds a clip to the specified track and returns the created clip ID.
     pub fn add_clip(
         &self,
@@ -937,7 +947,12 @@ mod tests {
 
         let video_track_id = snap.tracks[0].id.clone();
         let v2_id = session.add_track(FfiTrackKind::Video);
-        assert!(!session.toggle_track_mute(v2_id.clone()).unwrap() == false);
+        assert!(session.toggle_track_mute(v2_id.clone()).unwrap());
+        session.delete_track(v2_id.clone()).unwrap();
+        assert_eq!(session.get_snapshot().tracks.len(), 2);
+        assert!(session.undo());
+        assert_eq!(session.get_snapshot().tracks.len(), 3);
+        session.delete_track(v2_id).unwrap();
 
         let asset_id = session
             .add_media_asset(

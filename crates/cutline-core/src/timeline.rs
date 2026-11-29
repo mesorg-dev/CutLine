@@ -289,6 +289,30 @@ pub fn toggle_track_mute(project: &mut Project, track_id: &str) -> Result<bool, 
     Ok(muted)
 }
 
+/// Deletes an additional track if at least one track of the same [`TrackKind`] remains.
+pub fn delete_track(project: &mut Project, track_id: &str) -> Result<(), CoreError> {
+    let idx = project
+        .tracks
+        .iter()
+        .position(|t| t.id == track_id)
+        .ok_or_else(|| CoreError::TrackNotFound(track_id.to_string()))?;
+
+    let track = &project.tracks[idx];
+    if track.locked {
+        return Err(CoreError::TrackLocked(track_id.to_string()));
+    }
+
+    let kind = track.kind;
+    let same_kind_count = project.tracks.iter().filter(|t| t.kind == kind).count();
+    if same_kind_count <= 1 {
+        return Err(CoreError::CannotDeleteLastTrack { kind });
+    }
+
+    project.tracks.remove(idx);
+    project.meta.updated_at_ms = now_epoch_ms();
+    Ok(())
+}
+
 /// Adds a new clip to `track_id`, shifting past collisions if `requested_start_ms` overlaps.
 pub fn add_clip_to_track(
     project: &mut Project,

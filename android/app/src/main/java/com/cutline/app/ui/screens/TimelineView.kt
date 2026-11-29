@@ -32,6 +32,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.VolumeOff
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -57,6 +58,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
@@ -108,6 +110,7 @@ fun TimelineView(
     onScrubTo: (Long) -> Unit,
     onSelectClip: (String?) -> Unit,
     onToggleTrackMute: (String) -> Unit,
+    onDeleteTrack: (String) -> Unit,
     onBeginGesture: () -> Unit,
     onMoveClip: (
         clipId: String,
@@ -151,20 +154,31 @@ fun TimelineView(
     val currentMaxTimelineMs by rememberUpdatedState(maxTimelineMs)
     val currentTracks by rememberUpdatedState(snapshot.tracks)
 
-    val trackVerticalOffsetsPx = remember(snapshot.tracks, density) {
+    val trackVerticalBoundsPx = remember(snapshot.tracks, density) {
         with(density) {
-            var cursor = 0f
+            var cursor = 8.dp.toPx()
             snapshot.tracks.map { track ->
                 val h = if (track.kind == FfiTrackKind.VIDEO) {
                     VIDEO_TRACK_HEIGHT.toPx()
                 } else {
                     AUDIO_TRACK_HEIGHT.toPx()
                 }
-                val center = cursor + h / 2f
+                val top = cursor
+                val bottom = cursor + h
                 cursor += h + TRACK_SPACING.toPx()
-                center
+                top to bottom
             }
         }
+    }
+    val trackVerticalOffsetsPx = remember(trackVerticalBoundsPx) {
+        trackVerticalBoundsPx.map { (top, bottom) -> (top + bottom) / 2f }
+    }
+    val currentTrackBoundsPx by rememberUpdatedState(trackVerticalBoundsPx)
+    val videoTrackCount = remember(snapshot.tracks) {
+        snapshot.tracks.count { it.kind == FfiTrackKind.VIDEO }
+    }
+    val audioTrackCount = remember(snapshot.tracks) {
+        snapshot.tracks.count { it.kind == FfiTrackKind.AUDIO }
     }
 
     fun currentSnapThresholdMs(): ULong {
@@ -253,16 +267,11 @@ fun TimelineView(
                                         val event = awaitPointerEvent()
                                         val pan = event.calculatePan()
                                         if (abs(pan.x) > 0.5f) {
-                                            moved = true
                                             val deltaMs = (-pan.x / currentPxPerMs).roundToLong()
                                             onScrubTo((currentPlayhead + deltaMs).coerceIn(0L, currentMaxTimelineMs))
                                             event.changes.forEach { it.consume() }
                                         }
                                     } while (event.changes.any { it.pressed })
-
-                                    if (!moved) {
-                                        onSelectClip(null)
-                                    }
                                 }
                             },
                     ) {
@@ -304,10 +313,17 @@ fun TimelineView(
                                 } else {
                                     AUDIO_TRACK_HEIGHT
                                 }
+                                val canDelete = if (track.kind == FfiTrackKind.VIDEO) {
+                                    videoTrackCount > 1
+                                } else {
+                                    audioTrackCount > 1
+                                }
                                 TrackHeaderCell(
                                     shortName = trackLabelCounters[track.id] ?: track.name,
                                     track = track,
+                                    canDelete = canDelete,
                                     onToggleMute = { onToggleTrackMute(track.id) },
+                                    onDeleteTrack = { onDeleteTrack(track.id) },
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .height(rowHeight),
@@ -322,10 +338,12 @@ fun TimelineView(
                                 .clipToBounds()
                                 .pointerInput(Unit) {
                                     awaitEachGesture {
-                                        awaitFirstDown(requireUnconsumed = false)
+                                        val down = awaitFirstDown(requireUnconsumed = false)
+                                        val downPos = down.position
                                         var isScrubbing = false
                                         var wasMultiTouch = false
                                         var totalPanX = 0f
+                                        var lastChangeConsumed = down.isConsumed
 
                                         do {
                                             val event = awaitPointerEvent()
@@ -358,10 +376,23 @@ fun TimelineView(
                                                     event.changes.forEach { it.consume() }
                                                 }
                                             }
+                                            if (event.changes.any { it.isConsumed }) {
+                                                lastChangeConsumed = true
+                                            }
                                         } while (event.changes.any { it.pressed })
 
-                                        if (!isScrubbing && !wasMultiTouch) {
-                                            onSelectClip(null)
+                                        if (!isScrubbing && !wasMultiTouch && !lastChangeConsumed) {
+                                            val hitClip = hitTestClipAt(
+                                                pos = downPos,
+                                                tracks = currentTracks,
+                                                trackBoundsPx = currentTrackBoundsPx,
+                                                playheadMs = currentPlayhead,
+                                                pxPerMs = currentPxPerMs,
+                                                centerX = timelineCenterX,
+                                            )
+                                            if (hitClip == null) {
+                                                onSelectClip(null)
+                                            }
                                         }
                                     }
                                 },
@@ -405,9 +436,7 @@ fun TimelineView(
                                             val clipStartMs = clip.timelineStartMs.toLong()
                                             val clipDurMs = clip.timelineDurationMs.toLong()
                                             val leftPx = timelineCenterX + (clipStartMs - playheadMs) * pxPerMs
-                                            val widthPx = (clipDurMs * pxPerMs).coerceAtLeast(
-                                                with(density) { 6.dp.toPx() },
-                                            )
+                                            val widthPx = (clipDurMs * pxPerMs).coerceAtLeast(2f)
 
                                             // Skip clips far outside the viewport for smooth scrolling.
                                             if (leftPx + widthPx >= -120f && leftPx <= timelineAreaWidthPx + 120f) {
@@ -437,6 +466,7 @@ fun TimelineView(
                                                                 val down = awaitFirstDown(requireUnconsumed = false)
                                                                 var longPressed = false
                                                                 var cancelledByMove = false
+                                                                var releaseChange: PointerInputChange? = null
 
                                                                 val timeoutResult = withTimeoutOrNull(
                                                                     viewConfig.longPressTimeoutMillis,
@@ -449,6 +479,7 @@ fun TimelineView(
                                                                             it.id == down.id
                                                                         }
                                                                         if (change == null || !change.pressed) {
+                                                                            releaseChange = change
                                                                             return@withTimeoutOrNull false
                                                                         }
                                                                         if ((change.position - down.position).getDistance() > viewConfig.touchSlop) {
@@ -464,8 +495,9 @@ fun TimelineView(
 
                                                                 if (!longPressed) {
                                                                     if (!cancelledByMove) {
-                                                                        onSelectClip(clipRef.id)
                                                                         down.consume()
+                                                                        releaseChange?.consume()
+                                                                        onSelectClip(clipRef.id)
                                                                     }
                                                                     return@awaitEachGesture
                                                                 }
@@ -497,6 +529,7 @@ fun TimelineView(
                                                                             it.id == down.id
                                                                         }
                                                                         if (change == null || !change.pressed) {
+                                                                            change?.consume()
                                                                             onEndGesture()
                                                                             break
                                                                         }
@@ -698,7 +731,9 @@ fun TimelineView(
 private fun TrackHeaderCell(
     shortName: String,
     track: FfiTrack,
+    canDelete: Boolean,
     onToggleMute: () -> Unit,
+    onDeleteTrack: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Surface(
@@ -721,24 +756,42 @@ private fun TrackHeaderCell(
                     MaterialTheme.colorScheme.onSurface
                 },
             )
-            IconButton(
-                onClick = onToggleMute,
-                modifier = Modifier.size(28.dp),
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                Icon(
-                    imageVector = if (track.muted) {
-                        Icons.AutoMirrored.Outlined.VolumeOff
-                    } else {
-                        Icons.AutoMirrored.Outlined.VolumeUp
-                    },
-                    contentDescription = if (track.muted) "Включить звук" else "Выключить звук",
-                    tint = if (track.muted) {
-                        MaterialTheme.colorScheme.error
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                    modifier = Modifier.size(16.dp),
-                )
+                IconButton(
+                    onClick = onToggleMute,
+                    modifier = Modifier.size(26.dp),
+                ) {
+                    Icon(
+                        imageVector = if (track.muted) {
+                            Icons.AutoMirrored.Outlined.VolumeOff
+                        } else {
+                            Icons.AutoMirrored.Outlined.VolumeUp
+                        },
+                        contentDescription = if (track.muted) "Включить звук" else "Выключить звук",
+                        tint = if (track.muted) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+                if (canDelete) {
+                    IconButton(
+                        onClick = onDeleteTrack,
+                        modifier = Modifier.size(24.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Close,
+                            contentDescription = "Удалить дорожку",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(15.dp),
+                        )
+                    }
+                }
             }
         }
     }
@@ -1068,6 +1121,29 @@ private fun TimelineGuidesCanvas(
             )
         }
     }
+}
+
+private fun hitTestClipAt(
+    pos: Offset,
+    tracks: List<FfiTrack>,
+    trackBoundsPx: List<Pair<Float, Float>>,
+    playheadMs: Long,
+    pxPerMs: Float,
+    centerX: Float,
+): FfiTimelineClip? {
+    tracks.forEachIndexed { idx, track ->
+        val (top, bottom) = trackBoundsPx.getOrNull(idx) ?: return@forEachIndexed
+        if (pos.y in top..bottom) {
+            for (clip in track.clips) {
+                val left = centerX + (clip.timelineStartMs.toLong() - playheadMs) * pxPerMs
+                val width = (clip.timelineDurationMs.toLong() * pxPerMs).coerceAtLeast(2f)
+                if (pos.x in left..(left + width)) {
+                    return clip
+                }
+            }
+        }
+    }
+    return null
 }
 
 private fun findCompatibleTrackAtY(

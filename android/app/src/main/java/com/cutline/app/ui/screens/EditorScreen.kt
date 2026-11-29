@@ -36,6 +36,7 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Audiotrack
 import androidx.compose.material.icons.outlined.ChevronLeft
 import androidx.compose.material.icons.outlined.ChevronRight
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.ContentCut
 import androidx.compose.material.icons.outlined.DeleteOutline
@@ -79,6 +80,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -434,6 +436,7 @@ fun EditorScreen(
                         refreshSnapshot(saveAfter = true)
                     }.onFailure { showError(it) }
                 },
+                onClearSelection = { selectedClipId = null },
             )
         },
     ) { innerPadding ->
@@ -462,52 +465,54 @@ fun EditorScreen(
                         .background(Color.Black, RoundedCornerShape(8.dp))
                         .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(8.dp)),
                 ) {
-                    if (hasActiveVideo) {
-                        AndroidView(
-                            factory = { ctx ->
-                                TextureView(ctx).apply {
-                                    isOpaque = false
-                                    surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                                        private var surface: Surface? = null
-                                        override fun onSurfaceTextureAvailable(
-                                            st: SurfaceTexture,
-                                            w: Int,
-                                            h: Int,
-                                        ) {
-                                            val created = Surface(st)
-                                            surface = created
-                                            playbackController.attachVideoSurface(created)
-                                        }
-
-                                        override fun onSurfaceTextureSizeChanged(
-                                            st: SurfaceTexture,
-                                            w: Int,
-                                            h: Int,
-                                        ) = Unit
-
-                                        override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                                            playbackController.detachVideoSurface()
-                                            surface?.release()
-                                            surface = null
-                                            return true
-                                        }
-
-                                        override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+                    AndroidView(
+                        factory = { ctx ->
+                            TextureView(ctx).apply {
+                                isOpaque = false
+                                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                    private var surface: Surface? = null
+                                    override fun onSurfaceTextureAvailable(
+                                        st: SurfaceTexture,
+                                        w: Int,
+                                        h: Int,
+                                    ) {
+                                        val created = Surface(st)
+                                        surface = created
+                                        playbackController.attachVideoSurface(created)
                                     }
+
+                                    override fun onSurfaceTextureSizeChanged(
+                                        st: SurfaceTexture,
+                                        w: Int,
+                                        h: Int,
+                                    ) = Unit
+
+                                    override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                        playbackController.detachVideoSurface()
+                                        surface?.release()
+                                        surface = null
+                                        return true
+                                    }
+
+                                    override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
                                 }
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                alpha = if (hasActiveVideo && isPlaying && videoSurfaceReady) 1f else 0f
                             },
+                    )
+
+                    val bmp = previewBitmap
+                    if (hasActiveVideo && (!isPlaying || !videoSurfaceReady) && bmp != null) {
+                        Image(
+                            bitmap = bmp.asImageBitmap(),
+                            contentDescription = null,
+                            contentScale = ContentScale.Fit,
                             modifier = Modifier.fillMaxSize(),
                         )
-
-                        val bmp = previewBitmap
-                        if ((!isPlaying || !videoSurfaceReady) && bmp != null) {
-                            Image(
-                                bitmap = bmp.asImageBitmap(),
-                                contentDescription = null,
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                        }
                     }
                 }
             }
@@ -540,6 +545,17 @@ fun EditorScreen(
                 onToggleTrackMute = { trackId ->
                     runCatching {
                         session.toggleTrackMute(trackId)
+                        refreshSnapshot(saveAfter = true)
+                    }.onFailure { showError(it) }
+                },
+                onDeleteTrack = { trackId ->
+                    playbackController.pause()
+                    runCatching {
+                        val trackClips = snapshot.tracks.firstOrNull { it.id == trackId }?.clips.orEmpty()
+                        if (selectedClipId != null && trackClips.any { it.id == selectedClipId }) {
+                            selectedClipId = null
+                        }
+                        session.deleteTrack(trackId)
                         refreshSnapshot(saveAfter = true)
                     }.onFailure { showError(it) }
                 },
@@ -838,6 +854,7 @@ private fun EditorBottomToolbar(
     onOpenSpeed: () -> Unit,
     onDuplicateClip: () -> Unit,
     onDeleteClip: () -> Unit,
+    onClearSelection: () -> Unit,
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surface,
@@ -920,6 +937,13 @@ private fun EditorBottomToolbar(
                         tint = MaterialTheme.colorScheme.error,
                         onClick = onDeleteClip,
                         modifier = Modifier.weight(1f),
+                    )
+                    ToolbarActionItem(
+                        icon = Icons.Outlined.Close,
+                        label = "Снять",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        onClick = onClearSelection,
+                        modifier = Modifier.weight(0.8f),
                     )
                 }
             }

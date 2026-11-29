@@ -1,3 +1,4 @@
+use crate::models::TrackKind;
 use thiserror::Error;
 
 /// Errors returned by `cutline-core` validation, timeline, and serialization operations.
@@ -40,6 +41,9 @@ pub enum CoreError {
 
     #[error("Track is locked: {0}")]
     TrackLocked(String),
+
+    #[error("Cannot delete the last remaining {kind:?} track")]
+    CannotDeleteLastTrack { kind: TrackKind },
 
     #[error("Asset media kind does not match target track ({track_id})")]
     IncompatibleTrackKind { track_id: String },
