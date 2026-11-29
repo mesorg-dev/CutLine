@@ -1,0 +1,18 @@
+[package]
+name = "cutline-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+name = "cutline_ffi"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+
+[dependencies]
+cutline-core = { path = "../cutline-core" }
+thiserror.workspace = true
+uniffi.workspace = true
