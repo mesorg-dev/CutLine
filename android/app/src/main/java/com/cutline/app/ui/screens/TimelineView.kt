@@ -17,14 +17,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -50,7 +48,6 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -68,10 +65,12 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalViewConfiguration
+import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -91,17 +90,17 @@ import uniffi.cutline_ffi.FfiWorkArea
 import java.io.File
 import java.util.Locale
 import kotlin.math.abs
-import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
 private val TRACK_HEADER_WIDTH = 64.dp
-private val RULER_HEIGHT = 32.dp
+private val RULER_HEIGHT = 34.dp
 private val VIDEO_TRACK_HEIGHT = 64.dp
 private val AUDIO_TRACK_HEIGHT = 54.dp
 private val TRACK_SPACING = 6.dp
-private val TRIM_HANDLE_TOUCH_WIDTH = 24.dp
+private val TRIM_HANDLE_TOUCH_WIDTH = 28.dp
+private val TRIM_HANDLE_VISIBLE_WIDTH = 14.dp
 
 @Composable
 fun TimelineView(
@@ -141,6 +140,7 @@ fun TimelineView(
     val viewConfig = LocalViewConfiguration.current
     val textMeasurer = rememberTextMeasurer()
 
+    // Strict physical pixels per millisecond (px/ms).
     val minPxPerMs = with(density) { 8.dp.toPx() / 1000f }
     val maxPxPerMs = with(density) { 420.dp.toPx() / 1000f }
     val initialPxPerMs = with(density) { 56.dp.toPx() / 1000f }
@@ -183,6 +183,7 @@ fun TimelineView(
         trackVerticalBoundsPx.map { (top, bottom) -> (top + bottom) / 2f }
     }
     val currentTrackBoundsPx by rememberUpdatedState(trackVerticalBoundsPx)
+
     val videoTrackCount = remember(snapshot.tracks) {
         snapshot.tracks.count { it.kind == FfiTrackKind.VIDEO }
     }
@@ -230,12 +231,16 @@ fun TimelineView(
     ) {
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
             val headerWidthPx = with(density) { TRACK_HEADER_WIDTH.toPx() }
-            val timelineAreaWidthPx = (constraints.maxWidth.toFloat() - headerWidthPx).coerceAtLeast(1f)
-            val timelineCenterX = timelineAreaWidthPx / 2f
+            val viewportWidthPx = (constraints.maxWidth.toFloat() - headerWidthPx).coerceAtLeast(1f)
+            val viewportCenterPx = viewportWidthPx / 2f
+            val handleTouchPx = with(density) { TRIM_HANDLE_TOUCH_WIDTH.toPx() }
+            val handleVisiblePx = with(density) { TRIM_HANDLE_VISIBLE_WIDTH.toPx() }
             val verticalScroll = rememberScrollState()
 
+            fun timeToX(ms: Long): Float = viewportCenterPx + (ms - playheadMs) * pxPerMs
+
             Column(modifier = Modifier.fillMaxSize()) {
-                // Top row: Corner spacer + Time Ruler & Beat Markers
+                // Top row: Corner FPS cell + Time Ruler & Beat Markers + Work Area
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -264,11 +269,10 @@ fun TimelineView(
                             .pointerInput(Unit) {
                                 awaitEachGesture {
                                     val down = awaitFirstDown(requireUnconsumed = false)
-                                    var moved = false
                                     onScrubStart()
                                     val startX = down.position.x
                                     val targetMs =
-                                        (currentPlayhead + ((startX - timelineCenterX) / currentPxPerMs).roundToLong())
+                                        (currentPlayhead + ((startX - viewportCenterPx) / currentPxPerMs).roundToLong())
                                             .coerceIn(0L, currentMaxTimelineMs)
                                     onScrubTo(targetMs)
 
@@ -287,7 +291,7 @@ fun TimelineView(
                         RulerCanvas(
                             playheadMs = playheadMs,
                             pxPerMs = pxPerMs,
-                            centerX = timelineCenterX,
+                            centerX = viewportCenterPx,
                             beats = snapshot.activeBeats,
                             workArea = snapshot.workArea,
                             prerenderReady = prerenderReady,
@@ -297,11 +301,11 @@ fun TimelineView(
 
                         // Draggable Work Area start/end edge markers on the Ruler
                         snapshot.workArea?.let { area ->
-                            val startX = timelineCenterX + (area.startMs.toLong() - playheadMs) * pxPerMs
-                            val endX = timelineCenterX + (area.endMs.toLong() - playheadMs) * pxPerMs
+                            val startX = timeToX(area.startMs.toLong())
+                            val endX = timeToX(area.endMs.toLong())
                             val markerHalfPx = with(density) { 10.dp.toPx() }
 
-                            if (startX in -30f..(timelineAreaWidthPx + 30f)) {
+                            if (startX in -30f..(viewportWidthPx + 30f)) {
                                 WorkAreaMarkerHandle(
                                     isStart = true,
                                     prerenderReady = prerenderReady,
@@ -327,7 +331,7 @@ fun TimelineView(
                                         },
                                 )
                             }
-                            if (endX in -30f..(timelineAreaWidthPx + 30f)) {
+                            if (endX in -30f..(viewportWidthPx + 30f)) {
                                 WorkAreaMarkerHandle(
                                     isStart = false,
                                     prerenderReady = prerenderReady,
@@ -359,7 +363,7 @@ fun TimelineView(
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-                // Track rows area (left sticky headers + right interactive timeline canvas)
+                // Track rows area (left headers + right TimelineViewport)
                 Box(
                     modifier = Modifier
                         .weight(1f)
@@ -402,7 +406,7 @@ fun TimelineView(
                             }
                         }
 
-                        // Right scrollable/zoomable tracks area
+                        // Right TimelineViewport
                         Box(
                             modifier = Modifier
                                 .weight(1f)
@@ -459,7 +463,7 @@ fun TimelineView(
                                                 trackBoundsPx = currentTrackBoundsPx,
                                                 playheadMs = currentPlayhead,
                                                 pxPerMs = currentPxPerMs,
-                                                centerX = timelineCenterX,
+                                                centerX = viewportCenterPx,
                                             )
                                             if (hitClip == null) {
                                                 onSelectClip(null)
@@ -468,11 +472,10 @@ fun TimelineView(
                                     }
                                 },
                         ) {
-                            // Beat guide lines + snap guide across all tracks
                             TimelineGuidesCanvas(
                                 playheadMs = playheadMs,
                                 pxPerMs = pxPerMs,
-                                centerX = timelineCenterX,
+                                centerX = viewportCenterPx,
                                 beats = snapshot.activeBeats,
                                 activeSnapTimeMs = activeSnapTimeMs,
                                 modifier = Modifier.matchParentSize(),
@@ -495,6 +498,7 @@ fun TimelineView(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .height(rowHeight)
+                                            .clipToBounds()
                                             .background(
                                                 MaterialTheme.colorScheme.surface.copy(alpha = 0.55f),
                                             ),
@@ -505,228 +509,230 @@ fun TimelineView(
                                             val isDragging = clip.id == draggingClipId
 
                                             val clipStartMs = clip.timelineStartMs.toLong()
-                                            val clipDurMs = clip.timelineDurationMs.toLong()
-                                            val rawLeftPx = timelineCenterX + (clipStartMs - playheadMs) * pxPerMs
-                                            val rawWidthPx = (clipDurMs * pxPerMs).coerceAtLeast(2f)
-                                            val rawRightPx = rawLeftPx + rawWidthPx
+                                            val clipEndMs = clipStartMs + clip.timelineDurationMs.toLong()
+                                            val rawLeftPx = timeToX(clipStartMs)
+                                            val rawRightPx = timeToX(clipEndMs)
+                                            val rawWidthPx = (rawRightPx - rawLeftPx).coerceAtLeast(2f)
 
-                                            // Skip clips completely outside the viewport; clamp wide clips to avoid parent width cap.
-                                            if (rawRightPx >= -120f && rawLeftPx <= timelineAreaWidthPx + 120f) {
-                                                val visLeftPx = rawLeftPx.coerceAtLeast(-120f)
-                                                val visRightPx = rawRightPx.coerceAtMost(timelineAreaWidthPx + 120f)
-                                                val visWidthPx = (visRightPx - visLeftPx).coerceAtLeast(2f)
-                                                val visStartFrac = ((visLeftPx - rawLeftPx) / rawWidthPx).coerceIn(0f, 1f)
-                                                val visEndFrac = ((visRightPx - rawLeftPx) / rawWidthPx).coerceIn(visStartFrac, 1f)
-                                                val sourceSpan = (clip.sourceOutMs - clip.sourceInMs).toDouble()
-                                                val visSourceInMs = clip.sourceInMs + (sourceSpan * visStartFrac).roundToLong().toULong()
-                                                val visSourceOutMs = (clip.sourceInMs + (sourceSpan * visEndFrac).roundToLong().toULong())
-                                                    .coerceIn(visSourceInMs + 1uL, clip.sourceOutMs.coerceAtLeast(visSourceInMs + 1uL))
+                                            if (rawRightPx >= -handleTouchPx && rawLeftPx <= viewportWidthPx + handleTouchPx) {
+                                                val visLeftPx = rawLeftPx.coerceIn(0f, viewportWidthPx)
+                                                val visRightPx = rawRightPx.coerceIn(0f, viewportWidthPx)
+                                                val visWidthPx = (visRightPx - visLeftPx).coerceAtLeast(0f)
 
                                                 val clipRef by rememberUpdatedState(clip)
                                                 val trackIndexRef by rememberUpdatedState(trackIndex)
 
-                                                TimelineClipItem(
-                                                    clip = clip,
-                                                    asset = asset,
-                                                    trackKind = track.kind,
-                                                    isSelected = isSelected,
-                                                    isDragging = isDragging,
-                                                    useProxies = useProxies,
-                                                    visWidthPx = visWidthPx,
-                                                    visSourceInMs = visSourceInMs,
-                                                    visSourceOutMs = visSourceOutMs,
-                                                    rowHeight = rowHeight,
-                                                    thumbnailCache = thumbnailCache,
-                                                    modifier = Modifier
-                                                        .offset { IntOffset(visLeftPx.roundToInt(), 0) }
-                                                        .zIndex(
-                                                            when {
-                                                                isDragging -> 4f
-                                                                isSelected -> 2f
-                                                                else -> 1f
+                                                if (visWidthPx > 0.5f) {
+                                                    TimelineClipBody(
+                                                        clip = clip,
+                                                        asset = asset,
+                                                        trackKind = track.kind,
+                                                        isSelected = isSelected,
+                                                        isDragging = isDragging,
+                                                        useProxies = useProxies,
+                                                        rawLeftPx = rawLeftPx,
+                                                        rawRightPx = rawRightPx,
+                                                        rawWidthPx = rawWidthPx,
+                                                        visLeftPx = visLeftPx,
+                                                        visWidthPx = visWidthPx,
+                                                        viewportWidthPx = viewportWidthPx,
+                                                        rowHeight = rowHeight,
+                                                        thumbnailCache = thumbnailCache,
+                                                        modifier = Modifier
+                                                            .offset { IntOffset(visLeftPx.roundToInt(), 0) }
+                                                            .zIndex(
+                                                                when {
+                                                                    isDragging -> 4f
+                                                                    isSelected -> 2f
+                                                                    else -> 1f
+                                                                },
+                                                            )
+                                                            .pointerInput(clip.id) {
+                                                                awaitEachGesture {
+                                                                    val down = awaitFirstDown(requireUnconsumed = false)
+                                                                    var longPressed = false
+                                                                    var cancelledByMove = false
+                                                                    var releaseChange: PointerInputChange? = null
+
+                                                                    val timeoutResult = withTimeoutOrNull(
+                                                                        viewConfig.longPressTimeoutMillis,
+                                                                    ) {
+                                                                        while (true) {
+                                                                            val event = awaitPointerEvent(
+                                                                                PointerEventPass.Main,
+                                                                            )
+                                                                            val change = event.changes.firstOrNull {
+                                                                                it.id == down.id
+                                                                            }
+                                                                            if (change == null || !change.pressed) {
+                                                                                releaseChange = change
+                                                                                return@withTimeoutOrNull false
+                                                                            }
+                                                                            if ((change.position - down.position).getDistance() > viewConfig.touchSlop) {
+                                                                                cancelledByMove = true
+                                                                                return@withTimeoutOrNull false
+                                                                            }
+                                                                        }
+                                                                    }
+
+                                                                    if (timeoutResult == null && !cancelledByMove) {
+                                                                        longPressed = true
+                                                                    }
+
+                                                                    if (!longPressed) {
+                                                                        if (!cancelledByMove) {
+                                                                            down.consume()
+                                                                            releaseChange?.consume()
+                                                                            val nextSelection =
+                                                                                if (currentSelectedClipId == clipRef.id) {
+                                                                                    null
+                                                                                } else {
+                                                                                    clipRef.id
+                                                                                }
+                                                                            onSelectClip(nextSelection)
+                                                                        }
+                                                                        return@awaitEachGesture
+                                                                    }
+
+                                                                    // Enter Long-Press + Drag mode
+                                                                    haptic.performHapticFeedback(
+                                                                        HapticFeedbackType.LongPress,
+                                                                    )
+                                                                    onSelectClip(clipRef.id)
+                                                                    onBeginGesture()
+                                                                    draggingClipId = clipRef.id
+
+                                                                    val initialStartMs =
+                                                                        clipRef.timelineStartMs.toLong()
+                                                                    val initialTrackY = trackVerticalOffsetsPx
+                                                                        .getOrNull(trackIndexRef) ?: 0f
+                                                                    var totalDx = 0f
+                                                                    var totalDy = 0f
+                                                                    var lastSnapMs: Long? = null
+
+                                                                    try {
+                                                                        while (true) {
+                                                                            val event = awaitPointerEvent()
+                                                                            if (event.changes.count { it.pressed } > 1) {
+                                                                                onCancelGesture()
+                                                                                break
+                                                                            }
+                                                                            val change = event.changes.firstOrNull {
+                                                                                it.id == down.id
+                                                                            }
+                                                                            if (change == null || !change.pressed) {
+                                                                                change?.consume()
+                                                                                onEndGesture()
+                                                                                break
+                                                                            }
+                                                                            val delta = change.positionChange()
+                                                                            if (delta != Offset.Zero) {
+                                                                                change.consume()
+                                                                                totalDx += delta.x
+                                                                                totalDy += delta.y
+
+                                                                                val reqStartMs =
+                                                                                    (initialStartMs + (totalDx / currentPxPerMs).roundToLong())
+                                                                                        .coerceAtLeast(0L)
+                                                                                val pointerTrackY = initialTrackY + totalDy
+                                                                                val targetTrack = findCompatibleTrackAtY(
+                                                                                    tracks = currentTracks,
+                                                                                    trackCentersY = trackVerticalOffsetsPx,
+                                                                                    sourceKind = track.kind,
+                                                                                    yPx = pointerTrackY,
+                                                                                ) ?: track
+
+                                                                                val feedback = onMoveClip(
+                                                                                    clipRef.id,
+                                                                                    targetTrack.id,
+                                                                                    reqStartMs.toULong(),
+                                                                                    currentSnapThresholdMs(),
+                                                                                )
+                                                                                lastSnapMs = triggerSnapHaptic(
+                                                                                    feedback,
+                                                                                    lastSnapMs,
+                                                                                )
+                                                                            }
+                                                                        }
+                                                                    } finally {
+                                                                        draggingClipId = null
+                                                                        activeSnapTimeMs = null
+                                                                    }
+                                                                }
                                                             },
-                                                        )
-                                                        .pointerInput(clip.id) {
-                                                            awaitEachGesture {
-                                                                val down = awaitFirstDown(requireUnconsumed = false)
-                                                                var longPressed = false
-                                                                var cancelledByMove = false
-                                                                var releaseChange: PointerInputChange? = null
-
-                                                                val timeoutResult = withTimeoutOrNull(
-                                                                    viewConfig.longPressTimeoutMillis,
-                                                                ) {
-                                                                    while (true) {
-                                                                        val event = awaitPointerEvent(
-                                                                            PointerEventPass.Main,
-                                                                        )
-                                                                        val change = event.changes.firstOrNull {
-                                                                            it.id == down.id
-                                                                        }
-                                                                        if (change == null || !change.pressed) {
-                                                                            releaseChange = change
-                                                                            return@withTimeoutOrNull false
-                                                                        }
-                                                                        if ((change.position - down.position).getDistance() > viewConfig.touchSlop) {
-                                                                            cancelledByMove = true
-                                                                            return@withTimeoutOrNull false
-                                                                        }
-                                                                    }
-                                                                }
-
-                                                                if (timeoutResult == null && !cancelledByMove) {
-                                                                    longPressed = true
-                                                                }
-
-                                                                if (!longPressed) {
-                                                                    if (!cancelledByMove) {
-                                                                        down.consume()
-                                                                        releaseChange?.consume()
-                                                                        val nextSelection = if (currentSelectedClipId == clipRef.id) {
-                                                                            null
-                                                                        } else {
-                                                                            clipRef.id
-                                                                        }
-                                                                        onSelectClip(nextSelection)
-                                                                    }
-                                                                    return@awaitEachGesture
-                                                                }
-
-                                                                // Enter Long-Press + Drag mode
-                                                                haptic.performHapticFeedback(
-                                                                    HapticFeedbackType.LongPress,
-                                                                )
-                                                                onSelectClip(clipRef.id)
-                                                                onBeginGesture()
-                                                                draggingClipId = clipRef.id
-
-                                                                val initialStartMs =
-                                                                    clipRef.timelineStartMs.toLong()
-                                                                val initialTrackY = trackVerticalOffsetsPx
-                                                                    .getOrNull(trackIndexRef) ?: 0f
-                                                                var totalDx = 0f
-                                                                var totalDy = 0f
-                                                                var lastSnapMs: Long? = null
-
-                                                                try {
-                                                                    while (true) {
-                                                                        val event = awaitPointerEvent()
-                                                                        if (event.changes.count { it.pressed } > 1) {
-                                                                            onCancelGesture()
-                                                                            break
-                                                                        }
-                                                                        val change = event.changes.firstOrNull {
-                                                                            it.id == down.id
-                                                                        }
-                                                                        if (change == null || !change.pressed) {
-                                                                            change?.consume()
-                                                                            onEndGesture()
-                                                                            break
-                                                                        }
-                                                                        val delta = change.positionChange()
-                                                                        if (delta != Offset.Zero) {
-                                                                            change.consume()
-                                                                            totalDx += delta.x
-                                                                            totalDy += delta.y
-
-                                                                            val reqStartMs =
-                                                                                (initialStartMs + (totalDx / currentPxPerMs).roundToLong())
-                                                                                    .coerceAtLeast(0L)
-                                                                            val pointerTrackY = initialTrackY + totalDy
-                                                                            val targetTrack = findCompatibleTrackAtY(
-                                                                                tracks = currentTracks,
-                                                                                trackCentersY = trackVerticalOffsetsPx,
-                                                                                sourceKind = track.kind,
-                                                                                yPx = pointerTrackY,
-                                                                            ) ?: track
-
-                                                                            val feedback = onMoveClip(
-                                                                                clipRef.id,
-                                                                                targetTrack.id,
-                                                                                reqStartMs.toULong(),
-                                                                                currentSnapThresholdMs(),
-                                                                            )
-                                                                            lastSnapMs = triggerSnapHaptic(
-                                                                                feedback,
-                                                                                lastSnapMs,
-                                                                            )
-                                                                        }
-                                                                    }
-                                                                } finally {
-                                                                    draggingClipId = null
-                                                                    activeSnapTimeMs = null
-                                                                }
-                                                            }
-                                                        },
-                                                )
+                                                    )
+                                                }
 
                                                 if (isSelected) {
-                                                    val handleHalfPx = with(density) {
-                                                        (TRIM_HANDLE_TOUCH_WIDTH / 2).toPx()
-                                                    }
+                                                    // Flush inward trim handles with 0px gap inside [rawLeftPx .. rawRightPx].
+                                                    val handleHalfTouch = handleTouchPx / 2f
+                                                    val effectiveHandleWidthPx = minOf(handleVisiblePx, rawWidthPx / 2f)
 
-                                                    if (rawLeftPx in -48f..(timelineAreaWidthPx + 48f)) {
+                                                    if (rawLeftPx in -handleVisiblePx..(viewportWidthPx + handleVisiblePx)) {
+                                                        val touchLeftPx = (rawLeftPx + effectiveHandleWidthPx / 2f - handleHalfTouch)
+                                                            .coerceIn(0f, (viewportWidthPx - handleTouchPx).coerceAtLeast(0f))
+                                                        val visualOffsetInsideTouch = (rawLeftPx - touchLeftPx).roundToInt()
+
                                                         TrimHandle(
                                                             isLeft = true,
                                                             rowHeight = rowHeight,
+                                                            visibleWidthDp = with(density) { effectiveHandleWidthPx.toDp() },
+                                                            visualOffsetX = visualOffsetInsideTouch,
                                                             modifier = Modifier
-                                                                .offset {
-                                                                    IntOffset(
-                                                                        (rawLeftPx - handleHalfPx).roundToInt(),
-                                                                        0,
+                                                                .offset { IntOffset(touchLeftPx.roundToInt(), 0) }
+                                                                .zIndex(5f)
+                                                                .pointerInput(clip.id, FfiTrimEdge.START) {
+                                                                    var initialEdgeMs = 0L
+                                                                    var totalDx = 0f
+                                                                    var lastSnapMs: Long? = null
+                                                                    detectHorizontalDragGestures(
+                                                                        onDragStart = {
+                                                                            onBeginGesture()
+                                                                            initialEdgeMs =
+                                                                                clipRef.timelineStartMs.toLong()
+                                                                            totalDx = 0f
+                                                                            lastSnapMs = null
+                                                                        },
+                                                                        onHorizontalDrag = { change, dragAmount ->
+                                                                            change.consume()
+                                                                            totalDx += dragAmount
+                                                                            val reqMs =
+                                                                                (initialEdgeMs + (totalDx / currentPxPerMs).roundToLong())
+                                                                                    .coerceAtLeast(0L)
+                                                                            val fb = onTrimClip(
+                                                                                clipRef.id,
+                                                                                FfiTrimEdge.START,
+                                                                                reqMs.toULong(),
+                                                                                currentSnapThresholdMs(),
+                                                                            )
+                                                                            lastSnapMs = triggerSnapHaptic(fb, lastSnapMs)
+                                                                        },
+                                                                        onDragEnd = {
+                                                                            activeSnapTimeMs = null
+                                                                            onEndGesture()
+                                                                        },
+                                                                        onDragCancel = {
+                                                                            activeSnapTimeMs = null
+                                                                            onCancelGesture()
+                                                                        },
                                                                     )
-                                                                }
-                                                            .zIndex(5f)
-                                                            .pointerInput(clip.id, FfiTrimEdge.START) {
-                                                                var initialEdgeMs = 0L
-                                                                var totalDx = 0f
-                                                                var lastSnapMs: Long? = null
-                                                                detectHorizontalDragGestures(
-                                                                    onDragStart = {
-                                                                        onBeginGesture()
-                                                                        initialEdgeMs =
-                                                                            clipRef.timelineStartMs.toLong()
-                                                                        totalDx = 0f
-                                                                        lastSnapMs = null
-                                                                    },
-                                                                    onHorizontalDrag = { change, dragAmount ->
-                                                                        change.consume()
-                                                                        totalDx += dragAmount
-                                                                        val reqMs =
-                                                                            (initialEdgeMs + (totalDx / currentPxPerMs).roundToLong())
-                                                                                .coerceAtLeast(0L)
-                                                                        val fb = onTrimClip(
-                                                                            clipRef.id,
-                                                                            FfiTrimEdge.START,
-                                                                            reqMs.toULong(),
-                                                                            currentSnapThresholdMs(),
-                                                                        )
-                                                                        lastSnapMs = triggerSnapHaptic(fb, lastSnapMs)
-                                                                    },
-                                                                    onDragEnd = {
-                                                                        activeSnapTimeMs = null
-                                                                        onEndGesture()
-                                                                    },
-                                                                    onDragCancel = {
-                                                                        activeSnapTimeMs = null
-                                                                        onCancelGesture()
-                                                                    },
-                                                                )
-                                                            },
-                                                    )
+                                                                },
+                                                        )
                                                     }
 
-                                                    if (rawRightPx in -48f..(timelineAreaWidthPx + 48f)) {
+                                                    if (rawRightPx in -handleVisiblePx..(viewportWidthPx + handleVisiblePx)) {
+                                                        val handleLeftVisual = rawRightPx - effectiveHandleWidthPx
+                                                        val touchLeftPx = (rawRightPx - effectiveHandleWidthPx / 2f - handleHalfTouch)
+                                                            .coerceIn(0f, (viewportWidthPx - handleTouchPx).coerceAtLeast(0f))
+                                                        val visualOffsetInsideTouch = (handleLeftVisual - touchLeftPx).roundToInt()
+
                                                         TrimHandle(
                                                             isLeft = false,
                                                             rowHeight = rowHeight,
+                                                            visibleWidthDp = with(density) { effectiveHandleWidthPx.toDp() },
+                                                            visualOffsetX = visualOffsetInsideTouch,
                                                             modifier = Modifier
-                                                                .offset {
-                                                                    IntOffset(
-                                                                        (rawRightPx - handleHalfPx).roundToInt(),
-                                                                        0,
-                                                                    )
-                                                                }
+                                                                .offset { IntOffset(touchLeftPx.roundToInt(), 0) }
                                                                 .zIndex(5f)
                                                                 .pointerInput(clip.id, FfiTrimEdge.END) {
                                                                     var initialEdgeMs = 0L
@@ -776,7 +782,7 @@ fun TimelineView(
                         }
                     }
 
-                    // Fixed Center Playhead across ruler/tracks
+                    // Fixed Center Playhead across track viewport
                     Canvas(
                         modifier = Modifier
                             .fillMaxSize()
@@ -784,36 +790,34 @@ fun TimelineView(
                     ) {
                         drawLine(
                             color = Color.White,
-                            start = Offset(timelineCenterX, 0f),
-                            end = Offset(timelineCenterX, size.height),
+                            start = Offset(viewportCenterPx, 0f),
+                            end = Offset(viewportCenterPx, size.height),
                             strokeWidth = 1.5.dp.toPx(),
                         )
                     }
                 }
             }
 
-            // Playhead cap on top of ruler
+            // Compact Playhead cap at the very top of ruler so it does not cover second labels
             Canvas(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(RULER_HEIGHT)
                     .padding(start = TRACK_HEADER_WIDTH),
             ) {
-                val capHalf = 5.dp.toPx()
-                val capHeight = 8.dp.toPx()
+                val capHalf = 4.dp.toPx()
+                val capHeight = 5.dp.toPx()
                 val path = Path().apply {
-                    moveTo(timelineCenterX - capHalf, 0f)
-                    lineTo(timelineCenterX + capHalf, 0f)
-                    lineTo(timelineCenterX + capHalf, capHeight * 0.55f)
-                    lineTo(timelineCenterX, capHeight)
-                    lineTo(timelineCenterX - capHalf, capHeight * 0.55f)
+                    moveTo(viewportCenterPx - capHalf, 0f)
+                    lineTo(viewportCenterPx + capHalf, 0f)
+                    lineTo(viewportCenterPx, capHeight)
                     close()
                 }
                 drawPath(path = path, color = Color.White)
                 drawLine(
                     color = Color.White,
-                    start = Offset(timelineCenterX, capHeight),
-                    end = Offset(timelineCenterX, size.height),
+                    start = Offset(viewportCenterPx, capHeight),
+                    end = Offset(viewportCenterPx, size.height),
                     strokeWidth = 1.5.dp.toPx(),
                 )
             }
@@ -892,30 +896,27 @@ private fun TrackHeaderCell(
 }
 
 @Composable
-private fun TimelineClipItem(
+private fun TimelineClipBody(
     clip: FfiTimelineClip,
     asset: FfiMediaAsset?,
     trackKind: FfiTrackKind,
     isSelected: Boolean,
     isDragging: Boolean,
     useProxies: Boolean,
+    rawLeftPx: Float,
+    rawRightPx: Float,
+    rawWidthPx: Float,
+    visLeftPx: Float,
     visWidthPx: Float,
-    visSourceInMs: ULong,
-    visSourceOutMs: ULong,
-    rowHeight: androidx.compose.ui.unit.Dp,
+    viewportWidthPx: Float,
+    rowHeight: Dp,
     thumbnailCache: ThumbnailCache,
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
-    val widthDp = with(density) { visWidthPx.toDp() }
-    val shape = RoundedCornerShape(7.dp)
-
-    val borderColor = when {
-        isDragging -> MaterialTheme.colorScheme.primary
-        isSelected -> Color(0xFFECEFF4)
-        else -> MaterialTheme.colorScheme.outline
-    }
-    val borderWidth = if (isSelected || isDragging) 1.5.dp else 1.dp
+    val visWidthDp = with(density) { visWidthPx.toDp() }
+    val tileWidthPx = with(density) { (rowHeight * 1.15f).toPx() }.coerceAtLeast(36f)
+    val tileWidthDp = with(density) { tileWidthPx.toDp() }
 
     val effectiveVideoPath = remember(asset?.sourcePath, asset?.proxyPath, useProxies) {
         if (asset == null) {
@@ -930,35 +931,26 @@ private fun TimelineClipItem(
         }
     }
 
-    val thumbInMs = remember(visSourceInMs) { (visSourceInMs / 400uL) * 400uL }
-    val thumbOutMs = remember(visSourceOutMs, thumbInMs) {
-        ((visSourceOutMs + 399uL) / 400uL * 400uL).coerceAtLeast(thumbInMs + 1uL)
-    }
+    val totalTiles = ((rawWidthPx / tileWidthPx).toInt().coerceAtLeast(1))
+    val visStartTile = floor(((visLeftPx - rawLeftPx) / tileWidthPx).coerceAtLeast(0f)).toInt()
+    val visEndTile = ((visLeftPx + visWidthPx - rawLeftPx) / tileWidthPx).toInt().coerceIn(visStartTile, totalTiles - 1)
 
-    var thumbnails by remember(clip.id, thumbInMs, thumbOutMs, effectiveVideoPath) {
-        mutableStateOf(
-            if (trackKind == FfiTrackKind.VIDEO && asset != null) {
-                thumbnailCache.getCachedThumbnails(
-                    asset.id,
-                    thumbInMs,
-                    thumbOutMs,
-                    count = 5,
-                )
-            } else {
-                emptyList()
-            },
-        )
-    }
+    val sourceSpanMs = (clip.sourceOutMs - clip.sourceInMs).toLong().coerceAtLeast(1L)
 
-    LaunchedEffect(clip.assetId, thumbInMs, thumbOutMs, effectiveVideoPath) {
+    // Preload visible filmstrip tiles into ThumbnailCache without squeezing.
+    var cacheEpoch by remember { mutableStateOf(0) }
+    LaunchedEffect(clip.id, visStartTile, visEndTile, totalTiles, effectiveVideoPath) {
         if (trackKind == FfiTrackKind.VIDEO && asset != null && asset.kind == FfiMediaKind.VIDEO && effectiveVideoPath != null) {
-            thumbnails = thumbnailCache.loadClipThumbnails(
+            val startTs = clip.sourceInMs + ((visStartTile.toFloat() / totalTiles) * sourceSpanMs).roundToLong().toULong()
+            val endTs = clip.sourceInMs + (((visEndTile + 1).toFloat() / totalTiles).coerceAtMost(1f) * sourceSpanMs).roundToLong().toULong()
+            thumbnailCache.loadClipThumbnails(
                 assetId = asset.id,
                 sourcePath = effectiveVideoPath,
-                sourceInMs = thumbInMs,
-                sourceOutMs = thumbOutMs,
-                count = 5,
+                sourceInMs = startTs,
+                sourceOutMs = endTs.coerceAtLeast(startTs + 1uL),
+                count = (visEndTile - visStartTile + 1).coerceIn(3, 6),
             )
+            cacheEpoch += 1
         }
     }
 
@@ -967,10 +959,12 @@ private fun TimelineClipItem(
     } else {
         Color(0xFF192229)
     }
+    val unselectedBorder = MaterialTheme.colorScheme.outline
+    val selectedColor = if (isDragging) MaterialTheme.colorScheme.primary else Color(0xFFECEFF4)
 
     Box(
         modifier = modifier
-            .requiredWidth(widthDp)
+            .width(visWidthDp)
             .height(rowHeight)
             .graphicsLayer {
                 if (isDragging) {
@@ -979,39 +973,46 @@ private fun TimelineClipItem(
                     alpha = 0.92f
                 }
             }
-            .clip(shape)
             .background(containerBg)
-            .border(borderWidth, borderColor, shape),
+            .clipToBounds(),
     ) {
-        if (trackKind == FfiTrackKind.VIDEO) {
-            Row(modifier = Modifier.fillMaxSize()) {
-                val slots = thumbnails.ifEmpty { listOf(null) }
-                slots.forEach { bmp: Bitmap? ->
-                    if (bmp != null) {
-                        Image(
-                            bitmap = bmp.asImageBitmap(),
-                            contentDescription = null,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight(),
-                        )
-                    } else {
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight()
-                                .background(Color(0xFF20252C)),
-                        )
-                    }
+        if (trackKind == FfiTrackKind.VIDEO && asset != null) {
+            val cachedSamples = remember(cacheEpoch, clip.id, visStartTile, visEndTile, totalTiles) {
+                val startTs = clip.sourceInMs + ((visStartTile.toFloat() / totalTiles) * sourceSpanMs).roundToLong().toULong()
+                val endTs = clip.sourceInMs + (((visEndTile + 1).toFloat() / totalTiles).coerceAtMost(1f) * sourceSpanMs).roundToLong().toULong()
+                thumbnailCache.getCachedThumbnails(
+                    asset.id,
+                    startTs,
+                    endTs.coerceAtLeast(startTs + 1uL),
+                    count = (visEndTile - visStartTile + 1).coerceIn(3, 6),
+                )
+            }
+
+            for (tileIdx in visStartTile..visEndTile) {
+                val tileXInVis = (rawLeftPx - visLeftPx) + tileIdx * tileWidthPx
+                val sampleIdx = (tileIdx - visStartTile).coerceIn(0, (cachedSamples.size - 1).coerceAtLeast(0))
+                val bmp: Bitmap? = cachedSamples.getOrNull(sampleIdx)
+                if (bmp != null) {
+                    Image(
+                        bitmap = bmp.asImageBitmap(),
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .offset { IntOffset(tileXInVis.roundToInt(), 0) }
+                            .width(tileWidthDp)
+                            .fillMaxHeight(),
+                    )
                 }
             }
         } else if (asset != null && asset.waveformPeaks.isNotEmpty()) {
-            SlicedWaveformCanvas(
+            LockedWaveformCanvas(
                 peaks = asset.waveformPeaks,
                 assetDurationMs = asset.durationMs,
-                sourceInMs = visSourceInMs,
-                sourceOutMs = visSourceOutMs,
+                sourceInMs = clip.sourceInMs,
+                sourceOutMs = clip.sourceOutMs,
+                rawLeftPx = rawLeftPx,
+                rawWidthPx = rawWidthPx,
+                visLeftPx = visLeftPx,
                 waveColor = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.78f),
                 modifier = Modifier
                     .fillMaxSize()
@@ -1019,62 +1020,106 @@ private fun TimelineClipItem(
             )
         }
 
-        // Compact label + speed badge
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier
-                .align(Alignment.BottomStart)
-                .padding(4.dp)
-                .background(Color(0xB3101215), RoundedCornerShape(4.dp))
-                .padding(horizontal = 5.dp, vertical = 2.dp),
-        ) {
-            Text(
-                text = asset?.displayName ?: "Clip",
-                style = MaterialTheme.typography.labelSmall,
-                color = Color(0xFFECEDF0),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+        // Unbroken outline / selection border anchored strictly to rawLeftPx..rawRightPx
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val strokePx = if (isSelected || isDragging) 2.dp.toPx() else 1.dp.toPx()
+            val halfStroke = strokePx / 2f
+            val borderCol = if (isSelected || isDragging) selectedColor else unselectedBorder
+
+            // Top & bottom continuous lines
+            drawLine(
+                color = borderCol,
+                start = Offset(0f, halfStroke),
+                end = Offset(size.width, halfStroke),
+                strokeWidth = strokePx,
             )
-            if (abs(clip.speed - 1.0f) > 0.02f) {
-                Text(
-                    text = String.format(Locale.US, "%.2gx", clip.speed),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
+            drawLine(
+                color = borderCol,
+                start = Offset(0f, size.height - halfStroke),
+                end = Offset(size.width, size.height - halfStroke),
+                strokeWidth = strokePx,
+            )
+            if (rawLeftPx >= 0f) {
+                drawLine(
+                    color = borderCol,
+                    start = Offset(halfStroke, 0f),
+                    end = Offset(halfStroke, size.height),
+                    strokeWidth = strokePx,
                 )
+            }
+            if (rawRightPx <= viewportWidthPx) {
+                drawLine(
+                    color = borderCol,
+                    start = Offset(size.width - halfStroke, 0f),
+                    end = Offset(size.width - halfStroke, size.height),
+                    strokeWidth = strokePx,
+                )
+            }
+        }
+
+        // Compact label + speed badge
+        if (visWidthPx > 32f) {
+            val labelShift = if (isSelected && rawLeftPx >= 0f) TRIM_HANDLE_VISIBLE_WIDTH + 2.dp else 4.dp
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(start = labelShift, bottom = 4.dp, end = 4.dp)
+                    .background(Color(0xB3101215), RoundedCornerShape(4.dp))
+                    .padding(horizontal = 5.dp, vertical = 2.dp),
+            ) {
+                Text(
+                    text = asset?.displayName ?: "Clip",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color(0xFFECEDF0),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (abs(clip.speed - 1.0f) > 0.02f) {
+                    Text(
+                        text = String.format(Locale.US, "%.2gx", clip.speed),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
             }
         }
     }
 }
 
 @Composable
-private fun SlicedWaveformCanvas(
+private fun LockedWaveformCanvas(
     peaks: List<Float>,
     assetDurationMs: ULong,
     sourceInMs: ULong,
     sourceOutMs: ULong,
+    rawLeftPx: Float,
+    rawWidthPx: Float,
+    visLeftPx: Float,
     waveColor: Color,
     modifier: Modifier = Modifier,
 ) {
     Canvas(modifier = modifier) {
-        if (peaks.isEmpty() || assetDurationMs == 0uL) return@Canvas
+        if (peaks.isEmpty() || assetDurationMs == 0uL || rawWidthPx <= 0f) return@Canvas
         val dur = assetDurationMs.toFloat().coerceAtLeast(1f)
-        val startFrac = (sourceInMs.toFloat() / dur).coerceIn(0f, 1f)
-        val endFrac = (sourceOutMs.toFloat() / dur).coerceIn(startFrac, 1f)
-        val startIdx = floor(startFrac * peaks.size).toInt().coerceIn(0, peaks.lastIndex)
-        val endIdx = ceil(endFrac * peaks.size).toInt().coerceIn(startIdx + 1, peaks.size)
-        val sliceCount = (endIdx - startIdx).coerceAtLeast(1)
+        val srcStartFrac = (sourceInMs.toFloat() / dur).coerceIn(0f, 1f)
+        val srcEndFrac = (sourceOutMs.toFloat() / dur).coerceIn(srcStartFrac, 1f)
 
+        val stepPx = 3.dp.toPx()
+        val strokeW = 1.8.dp.toPx()
         val midY = size.height / 2f
-        val maxBars = (size.width / 2.5.dp.toPx()).toInt().coerceIn(8, 220)
-        val step = size.width / maxBars
-        val strokeW = (step * 0.55f).coerceIn(1.dp.toPx(), 2.5.dp.toPx())
 
-        for (bar in 0 until maxBars) {
-            val peakIdx = (startIdx + (bar.toFloat() / maxBars * sliceCount).toInt())
-                .coerceIn(0, peaks.lastIndex)
+        val firstBarIdx = floor(((visLeftPx - rawLeftPx) / stepPx).coerceAtLeast(0f)).toInt()
+        val lastBarIdx = floor(((visLeftPx + size.width - rawLeftPx) / stepPx).coerceAtLeast(0f)).toInt()
+
+        for (barIdx in firstBarIdx..lastBarIdx) {
+            val x = (rawLeftPx - visLeftPx) + barIdx * stepPx
+            if (x < 0f || x > size.width) continue
+            val clipFrac = ((barIdx * stepPx) / rawWidthPx).coerceIn(0f, 1f)
+            val assetFrac = srcStartFrac + (srcEndFrac - srcStartFrac) * clipFrac
+            val peakIdx = (assetFrac * peaks.size).toInt().coerceIn(0, peaks.lastIndex)
             val amp = peaks[peakIdx].coerceIn(0.05f, 1f)
-            val x = bar * step + step * 0.5f
             val halfH = amp * midY * 0.88f
             drawLine(
                 color = waveColor,
@@ -1089,11 +1134,13 @@ private fun SlicedWaveformCanvas(
 @Composable
 private fun TrimHandle(
     isLeft: Boolean,
-    rowHeight: androidx.compose.ui.unit.Dp,
+    rowHeight: Dp,
+    visibleWidthDp: Dp,
+    visualOffsetX: Int,
     modifier: Modifier = Modifier,
 ) {
     Box(
-        contentAlignment = Alignment.Center,
+        contentAlignment = Alignment.CenterStart,
         modifier = modifier
             .width(TRIM_HANDLE_TOUCH_WIDTH)
             .height(rowHeight),
@@ -1101,8 +1148,9 @@ private fun TrimHandle(
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
-                .width(10.dp)
-                .height(rowHeight - 4.dp)
+                .offset { IntOffset(visualOffsetX, 0) }
+                .width(visibleWidthDp)
+                .height(rowHeight)
                 .background(
                     color = Color(0xFFECEFF4),
                     shape = if (isLeft) {
@@ -1160,7 +1208,7 @@ private fun RulerCanvas(
     workArea: FfiWorkArea?,
     prerenderReady: Boolean,
     activeSnapTimeMs: Long?,
-    textMeasurer: androidx.compose.ui.text.TextMeasurer,
+    textMeasurer: TextMeasurer,
 ) {
     val tickColor = MaterialTheme.colorScheme.outline
     val labelColor = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1191,6 +1239,7 @@ private fun RulerCanvas(
                 )
             }
         }
+
         val visibleStartMs = ((playheadMs - (centerX / pxPerMs)).toLong()).coerceAtLeast(0L)
         val visibleEndMs = (playheadMs + ((size.width - centerX) / pxPerMs)).toLong().coerceAtLeast(0L)
 
@@ -1208,7 +1257,7 @@ private fun RulerCanvas(
             val x = centerX + (t - playheadMs) * pxPerMs
             if (x in -20f..(size.width + 20f)) {
                 val isMajor = t % majorStep == 0L
-                val tickH = if (isMajor) 12.dp.toPx() else 6.dp.toPx()
+                val tickH = if (isMajor) 10.dp.toPx() else 5.dp.toPx()
                 drawLine(
                     color = tickColor,
                     start = Offset(x, size.height - tickH),
@@ -1218,18 +1267,20 @@ private fun RulerCanvas(
                 if (isMajor) {
                     val label = formatRulerTime(t)
                     val measured = textMeasurer.measure(label, style = labelStyle)
-                    drawText(
-                        textLayoutResult = measured,
-                        topLeft = Offset(x + 3.dp.toPx(), 4.dp.toPx()),
-                    )
+                    val centeredX = x - measured.size.width / 2f
+                    if (centeredX + measured.size.width > 0f && centeredX < size.width) {
+                        drawText(
+                            textLayoutResult = measured,
+                            topLeft = Offset(centeredX, 6.dp.toPx()),
+                        )
+                    }
                 }
             }
             t += minorStep
         }
 
-        // Beat diamond markers along the ruler bottom edge
-        val diamondRadius = 4.dp.toPx()
-        val diamondY = size.height - 6.dp.toPx()
+        val diamondRadius = 3.5.dp.toPx()
+        val diamondY = size.height - 5.dp.toPx()
         beats.forEach { beat ->
             val beatMs = beat.timeMs.toLong()
             if (beatMs in (visibleStartMs - 100L)..(visibleEndMs + 100L)) {

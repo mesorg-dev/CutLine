@@ -12,11 +12,15 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -76,13 +80,16 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
@@ -96,6 +103,8 @@ import com.cutline.app.media.ThumbnailCache
 import com.cutline.app.media.WorkAreaPrerenderer
 import com.cutline.app.playback.TimelinePlaybackController
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.cutline_ffi.FfiBeatFocus
@@ -188,10 +197,15 @@ fun EditorScreen(
     val playheadMs by playbackController.playheadMs.collectAsState()
     val isPlaying by playbackController.isPlaying.collectAsState()
     val previewBitmap by playbackController.previewBitmap.collectAsState()
-    val hasActiveVideo by playbackController.hasActiveVideo.collectAsState()
+    val isVideoVisible by playbackController.isVideoVisible.collectAsState()
     val videoSurfaceReady by playbackController.videoSurfaceReady.collectAsState()
     val prerenderState by prerenderer.state.collectAsState()
     val proxyStatuses by proxyGenerator.statuses.collectAsState()
+
+    LaunchedEffect(prerenderState) {
+        val failed = prerenderState as? PrerenderState.Failed ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar("Ошибка предрендера: ${failed.message}")
+    }
 
     LaunchedEffect(snapshot, useProxies, prerenderState) {
         prerenderer.invalidateIfNeeded(snapshot.timelineRevision, snapshot.workArea)
@@ -539,6 +553,7 @@ fun EditorScreen(
                     modifier = Modifier
                         .fillMaxHeight()
                         .aspectRatio(aspectRatio, matchHeightConstraintsFirst = true)
+                        .clip(RoundedCornerShape(8.dp))
                         .background(Color.Black, RoundedCornerShape(8.dp))
                         .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(8.dp)),
                 ) {
@@ -578,17 +593,25 @@ fun EditorScreen(
                         modifier = Modifier
                             .fillMaxSize()
                             .graphicsLayer {
-                                alpha = if (hasActiveVideo && isPlaying && videoSurfaceReady) 1f else 0f
+                                alpha = if (isVideoVisible && videoSurfaceReady) 1f else 0f
                             },
                     )
 
                     val bmp = previewBitmap
-                    if (hasActiveVideo && (!isPlaying || !videoSurfaceReady) && bmp != null) {
+                    if (isVideoVisible && !videoSurfaceReady && bmp != null) {
                         Image(
                             bitmap = bmp.asImageBitmap(),
                             contentDescription = null,
                             contentScale = ContentScale.Fit,
                             modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+
+                    if (!isVideoVisible) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color.Black),
                         )
                     }
                 }
@@ -940,26 +963,16 @@ private fun TransportAndWorkAreaBar(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Surface(
-                        onClick = onStepBack,
-                        shape = RoundedCornerShape(8.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainer,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.ChevronLeft,
-                                contentDescription = "Назад на 1 кадр",
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Text(
-                                text = "1к",
-                                style = MaterialTheme.typography.labelSmall,
-                            )
-                        }
+                    StepFrameButton(onStep = onStepBack) {
+                        Icon(
+                            imageVector = Icons.Outlined.ChevronLeft,
+                            contentDescription = "Назад на 1 кадр",
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = "1к",
+                            style = MaterialTheme.typography.labelSmall,
+                        )
                     }
 
                     Surface(
@@ -980,26 +993,16 @@ private fun TransportAndWorkAreaBar(
                         }
                     }
 
-                    Surface(
-                        onClick = onStepForward,
-                        shape = RoundedCornerShape(8.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainer,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                        ) {
-                            Text(
-                                text = "1к",
-                                style = MaterialTheme.typography.labelSmall,
-                            )
-                            Icon(
-                                imageVector = Icons.Outlined.ChevronRight,
-                                contentDescription = "Вперёд на 1 кадр",
-                                modifier = Modifier.size(16.dp),
-                            )
-                        }
+                    StepFrameButton(onStep = onStepForward) {
+                        Text(
+                            text = "1к",
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                        Icon(
+                            imageVector = Icons.Outlined.ChevronRight,
+                            contentDescription = "Вперёд на 1 кадр",
+                            modifier = Modifier.size(16.dp),
+                        )
                     }
                 }
 
@@ -1115,6 +1118,45 @@ private fun TransportAndWorkAreaBar(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun StepFrameButton(
+    onStep: () -> Unit,
+    content: @Composable RowScope.() -> Unit,
+) {
+    val currentOnStep by rememberUpdatedState(onStep)
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.pointerInput(Unit) {
+            coroutineScope {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    currentOnStep()
+                    val repeatJob = launch {
+                        delay(300L)
+                        while (true) {
+                            currentOnStep()
+                            delay(80L)
+                        }
+                    }
+                    try {
+                        waitForUpOrCancellation()
+                    } finally {
+                        repeatJob.cancel()
+                    }
+                }
+            }
+        },
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+            content = content,
+        )
     }
 }
 

@@ -1,6 +1,10 @@
 package com.cutline.app.media
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.net.Uri
 import androidx.annotation.OptIn
 import androidx.media3.common.Effect
@@ -33,9 +37,13 @@ import kotlinx.coroutines.launch
 import uniffi.cutline_ffi.FfiMediaAsset
 import uniffi.cutline_ffi.FfiTimelineClip
 import uniffi.cutline_ffi.FfiTimelineSnapshot
+import uniffi.cutline_ffi.FfiTrack
 import uniffi.cutline_ffi.FfiTrackKind
 import uniffi.cutline_ffi.FfiWorkArea
 import java.io.File
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
@@ -127,7 +135,15 @@ class WorkAreaPrerenderer(
         val tempFile = File(cacheDir, "preview_cache_${snapshot.timelineRevision}.tmp.mp4")
         if (tempFile.exists()) tempFile.delete()
 
-        val composition = buildComposition(snapshot, startMs, endMs, useProxies)
+        val composition = try {
+            buildComposition(snapshot, startMs, endMs, useProxies)
+        } catch (t: Throwable) {
+            _state.value = PrerenderState.Failed(
+                t.message ?: "Ошибка подготовки композиции предрендера",
+            )
+            return
+        }
+
         if (composition == null) {
             _state.value = PrerenderState.Failed("В выделенной зоне нет клипов для предрендера")
             return
@@ -207,66 +223,84 @@ class WorkAreaPrerenderer(
             snapshot.meta.width.toInt(),
             snapshot.meta.height.toInt(),
         )
+        val projectFps = snapshot.meta.fps.toInt().coerceIn(15, 60)
+        val audioTrackPresenceCache = HashMap<String, Boolean>()
 
-        val sequences = mutableListOf<EditedMediaItemSequence>()
-
-        // Primary unmuted Video sequence (or first video track)
-        val videoTrack = snapshot.tracks.firstOrNull {
+        val primaryVideoTrack: FfiTrack? = snapshot.tracks.firstOrNull {
             it.kind == FfiTrackKind.VIDEO && !it.muted && hasClipsInRange(it.clips, areaStartMs, areaEndMs)
         } ?: snapshot.tracks.firstOrNull {
             it.kind == FfiTrackKind.VIDEO && hasClipsInRange(it.clips, areaStartMs, areaEndMs)
         }
 
-        if (videoTrack != null) {
-            buildSequenceForTrack(
-                clips = videoTrack.clips,
-                assetsById = assetsById,
-                areaStartMs = areaStartMs,
-                areaEndMs = areaEndMs,
-                removeAudio = videoTrack.muted,
-                removeVideo = false,
-                useProxies = useProxies,
-                previewWidth = previewW,
-                previewHeight = previewH,
-            )?.let { sequences.add(it) }
+        val unmutedAudioTracks = snapshot.tracks.filter {
+            it.kind == FfiTrackKind.AUDIO && !it.muted && hasClipsInRange(it.clips, areaStartMs, areaEndMs)
         }
 
-        // Unmuted Audio tracks
-        snapshot.tracks
-            .filter { it.kind == FfiTrackKind.AUDIO && !it.muted }
-            .forEach { audioTrack ->
-                buildSequenceForTrack(
-                    clips = audioTrack.clips,
-                    assetsById = assetsById,
-                    areaStartMs = areaStartMs,
-                    areaEndMs = areaEndMs,
-                    removeAudio = false,
-                    removeVideo = true,
-                    useProxies = useProxies,
-                    previewWidth = previewW,
-                    previewHeight = previewH,
-                )?.let { sequences.add(it) }
-            }
+        val hasAnyVideoInRange = primaryVideoTrack != null
+        val hasAnyAudioInRange = unmutedAudioTracks.isNotEmpty() ||
+            (primaryVideoTrack != null && !primaryVideoTrack.muted)
 
-        if (sequences.isEmpty()) return null
+        if (!hasAnyVideoInRange && !hasAnyAudioInRange) {
+            return null
+        }
+
+        val sequences = mutableListOf<EditedMediaItemSequence>()
+
+        // 1. Continuous gap-free video-only sequence (real clips + black_frame.png gaps, all removeAudio=true)
+        val blackFrameFile = ensureBlackFrameFile(appContext)
+        val videoSequence = buildContinuousVideoSequence(
+            clips = primaryVideoTrack?.clips.orEmpty(),
+            assetsById = assetsById,
+            blackFrameFile = blackFrameFile,
+            areaStartMs = areaStartMs,
+            areaEndMs = areaEndMs,
+            useProxies = useProxies,
+            previewWidth = previewW,
+            previewHeight = previewH,
+            projectFps = projectFps,
+        )
+        sequences.add(videoSequence)
+
+        // 2. Separate audio-only sequences (only for tracks whose overlapping clips actually contain audio)
+        val audioCandidateTracks = buildList {
+            if (primaryVideoTrack != null && !primaryVideoTrack.muted) {
+                add(primaryVideoTrack)
+            }
+            addAll(unmutedAudioTracks)
+        }
+
+        val silentWavFile by lazy { ensureSilentWavFile(appContext) }
+        for (track in audioCandidateTracks) {
+            val audioSequence = buildAudioOnlySequence(
+                clips = track.clips,
+                assetsById = assetsById,
+                silentWavFile = silentWavFile,
+                areaStartMs = areaStartMs,
+                areaEndMs = areaEndMs,
+                audioCache = audioTrackPresenceCache,
+            )
+            if (audioSequence != null) {
+                sequences.add(audioSequence)
+            }
+        }
+
         return Composition.Builder(sequences).build()
     }
 
-    private fun buildSequenceForTrack(
+    private fun buildContinuousVideoSequence(
         clips: List<FfiTimelineClip>,
         assetsById: Map<String, FfiMediaAsset>,
+        blackFrameFile: File,
         areaStartMs: Long,
         areaEndMs: Long,
-        removeAudio: Boolean,
-        removeVideo: Boolean,
         useProxies: Boolean,
         previewWidth: Int,
         previewHeight: Int,
-    ): EditedMediaItemSequence? {
+        projectFps: Int,
+    ): EditedMediaItemSequence {
         val sorted = clips.sortedBy { it.timelineStartMs }
         val builder = EditedMediaItemSequence.Builder()
         var cursorMs = areaStartMs
-        var itemCount = 0
 
         for (clip in sorted) {
             val clipStart = clip.timelineStartMs.toLong()
@@ -274,21 +308,30 @@ class WorkAreaPrerenderer(
             if (clipEnd <= areaStartMs || clipStart >= areaEndMs) continue
 
             val asset = assetsById[clip.assetId] ?: continue
-            val segStart = maxOf(clipStart, areaStartMs)
+            val segStart = maxOf(clipStart, areaStartMs, cursorMs)
             val segEnd = minOf(clipEnd, areaEndMs)
             if (segEnd <= segStart) continue
 
             if (segStart > cursorMs) {
-                builder.addGap((segStart - cursorMs) * 1000L)
+                builder.addItem(
+                    buildBlackFrameItem(
+                        blackFrameFile = blackFrameFile,
+                        durationMs = segStart - cursorMs,
+                        projectFps = projectFps,
+                        previewWidth = previewWidth,
+                        previewHeight = previewHeight,
+                    ),
+                )
             }
 
             val speed = clip.speed.coerceIn(0.25f, 4.0f)
+            val assetDuration = asset.durationMs.toLong().coerceAtLeast(2L)
             val srcStartMs = (clip.sourceInMs.toLong() + ((segStart - clipStart) * speed.toDouble()).roundToLong())
-                .coerceIn(0L, asset.durationMs.toLong())
+                .coerceIn(0L, assetDuration - 1L)
             val srcEndMs = (clip.sourceInMs.toLong() + ((segEnd - clipStart) * speed.toDouble()).roundToLong())
-                .coerceIn(srcStartMs + 1L, asset.durationMs.toLong())
+                .coerceIn(srcStartMs + 1L, assetDuration)
 
-            val filePath = if (!removeVideo && useProxies && !asset.proxyPath.isNullOrBlank()) {
+            val filePath = if (useProxies && !asset.proxyPath.isNullOrBlank()) {
                 val proxy = asset.proxyPath!!
                 if (File(proxy).exists()) proxy else asset.sourcePath
             } else {
@@ -305,41 +348,190 @@ class WorkAreaPrerenderer(
                 )
                 .build()
 
-            val videoEffects = mutableListOf<Effect>()
-            val audioProcessors = mutableListOf<AudioProcessor>()
-
-            if (!removeVideo) {
-                videoEffects.add(
-                    Presentation.createForWidthAndHeight(
-                        previewWidth,
-                        previewHeight,
-                        Presentation.LAYOUT_SCALE_TO_FIT,
-                    ),
-                )
-                if (abs(speed - 1.0f) > 0.01f) {
-                    videoEffects.add(SpeedChangeEffect(speed))
-                }
-            }
-            if (!removeAudio && abs(speed - 1.0f) > 0.01f) {
-                audioProcessors.add(SonicAudioProcessor().apply { setSpeed(speed) })
+            val videoEffects = mutableListOf<Effect>(
+                Presentation.createForWidthAndHeight(
+                    previewWidth,
+                    previewHeight,
+                    Presentation.LAYOUT_SCALE_TO_FIT,
+                ),
+            )
+            if (abs(speed - 1.0f) > 0.01f) {
+                videoEffects.add(SpeedChangeEffect(speed))
             }
 
             val edited = EditedMediaItem.Builder(mediaItem)
-                .setRemoveAudio(removeAudio)
-                .setRemoveVideo(removeVideo)
-                .setEffects(Effects(audioProcessors, videoEffects))
+                .setRemoveAudio(true)
+                .setRemoveVideo(false)
+                .setEffects(Effects(emptyList(), videoEffects))
                 .build()
 
             builder.addItem(edited)
             cursorMs = segEnd
-            itemCount += 1
         }
 
-        if (itemCount == 0) return null
         if (cursorMs < areaEndMs) {
-            builder.addGap((areaEndMs - cursorMs) * 1000L)
+            builder.addItem(
+                buildBlackFrameItem(
+                    blackFrameFile = blackFrameFile,
+                    durationMs = areaEndMs - cursorMs,
+                    projectFps = projectFps,
+                    previewWidth = previewWidth,
+                    previewHeight = previewHeight,
+                ),
+            )
+        }
+
+        return builder.build()
+    }
+
+    private fun buildBlackFrameItem(
+        blackFrameFile: File,
+        durationMs: Long,
+        projectFps: Int,
+        previewWidth: Int,
+        previewHeight: Int,
+    ): EditedMediaItem {
+        val safeDurationMs = durationMs.coerceAtLeast(1L)
+        val mediaItem = MediaItem.Builder()
+            .setUri(Uri.fromFile(blackFrameFile))
+            .setMimeType(MimeTypes.IMAGE_PNG)
+            .build()
+
+        val presentation = Presentation.createForWidthAndHeight(
+            previewWidth,
+            previewHeight,
+            Presentation.LAYOUT_SCALE_TO_FIT,
+        )
+
+        return EditedMediaItem.Builder(mediaItem)
+            .setDurationUs(safeDurationMs * 1000L)
+            .setFrameRate(projectFps)
+            .setRemoveAudio(true)
+            .setRemoveVideo(false)
+            .setEffects(Effects(emptyList(), listOf(presentation)))
+            .build()
+    }
+
+    private fun buildAudioOnlySequence(
+        clips: List<FfiTimelineClip>,
+        assetsById: Map<String, FfiMediaAsset>,
+        silentWavFile: File,
+        areaStartMs: Long,
+        areaEndMs: Long,
+        audioCache: MutableMap<String, Boolean>,
+    ): EditedMediaItemSequence? {
+        val sorted = clips.sortedBy { it.timelineStartMs }
+        val builder = EditedMediaItemSequence.Builder()
+        var cursorMs = areaStartMs
+        var audioItemCount = 0
+
+        for (clip in sorted) {
+            val clipStart = clip.timelineStartMs.toLong()
+            val clipEnd = clipStart + clip.timelineDurationMs.toLong()
+            if (clipEnd <= areaStartMs || clipStart >= areaEndMs) continue
+
+            val asset = assetsById[clip.assetId] ?: continue
+            if (!hasAudioTrack(asset.sourcePath, audioCache)) continue
+
+            val segStart = maxOf(clipStart, areaStartMs, cursorMs)
+            val segEnd = minOf(clipEnd, areaEndMs)
+            if (segEnd <= segStart) continue
+
+            if (segStart > cursorMs) {
+                appendSilentAudioGap(builder, silentWavFile, segStart - cursorMs)
+            }
+
+            val speed = clip.speed.coerceIn(0.25f, 4.0f)
+            val assetDuration = asset.durationMs.toLong().coerceAtLeast(2L)
+            val srcStartMs = (clip.sourceInMs.toLong() + ((segStart - clipStart) * speed.toDouble()).roundToLong())
+                .coerceIn(0L, assetDuration - 1L)
+            val srcEndMs = (clip.sourceInMs.toLong() + ((segEnd - clipStart) * speed.toDouble()).roundToLong())
+                .coerceIn(srcStartMs + 1L, assetDuration)
+
+            val mediaItem = MediaItem.Builder()
+                .setUri(Uri.fromFile(File(asset.sourcePath)))
+                .setClippingConfiguration(
+                    MediaItem.ClippingConfiguration.Builder()
+                        .setStartPositionMs(srcStartMs)
+                        .setEndPositionMs(srcEndMs)
+                        .build(),
+                )
+                .build()
+
+            val audioProcessors = mutableListOf<AudioProcessor>()
+            if (abs(speed - 1.0f) > 0.01f) {
+                audioProcessors.add(SonicAudioProcessor().apply { setSpeed(speed) })
+            }
+
+            val edited = EditedMediaItem.Builder(mediaItem)
+                .setRemoveAudio(false)
+                .setRemoveVideo(true)
+                .setEffects(Effects(audioProcessors, emptyList()))
+                .build()
+
+            builder.addItem(edited)
+            cursorMs = segEnd
+            audioItemCount += 1
+        }
+
+        if (audioItemCount == 0) return null
+
+        if (cursorMs < areaEndMs) {
+            appendSilentAudioGap(builder, silentWavFile, areaEndMs - cursorMs)
         }
         return builder.build()
+    }
+
+    private fun appendSilentAudioGap(
+        builder: EditedMediaItemSequence.Builder,
+        silentWavFile: File,
+        gapMs: Long,
+    ) {
+        var remaining = gapMs.coerceAtLeast(1L)
+        while (remaining > 0L) {
+            val chunkMs = minOf(remaining, SILENT_WAV_DURATION_MS)
+            val item = MediaItem.Builder()
+                .setUri(Uri.fromFile(silentWavFile))
+                .setClippingConfiguration(
+                    MediaItem.ClippingConfiguration.Builder()
+                        .setStartPositionMs(0L)
+                        .setEndPositionMs(chunkMs)
+                        .build(),
+                )
+                .build()
+            val edited = EditedMediaItem.Builder(item)
+                .setRemoveAudio(false)
+                .setRemoveVideo(true)
+                .build()
+            builder.addItem(edited)
+            remaining -= chunkMs
+        }
+    }
+
+    private fun hasAudioTrack(
+        sourcePath: String,
+        cache: MutableMap<String, Boolean>,
+    ): Boolean {
+        cache[sourcePath]?.let { return it }
+        val found = runCatching {
+            val extractor = MediaExtractor()
+            try {
+                extractor.setDataSource(sourcePath)
+                var hasAudio = false
+                for (i in 0 until extractor.trackCount) {
+                    val mime = extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME)
+                    if (mime != null && mime.startsWith("audio/", ignoreCase = true)) {
+                        hasAudio = true
+                        break
+                    }
+                }
+                hasAudio
+            } finally {
+                extractor.release()
+            }
+        }.getOrDefault(false)
+        cache[sourcePath] = found
+        return found
     }
 
     private fun hasClipsInRange(clips: List<FfiTimelineClip>, startMs: Long, endMs: Long): Boolean {
@@ -360,11 +552,68 @@ class WorkAreaPrerenderer(
         return outW to outH
     }
 
+    private fun ensureBlackFrameFile(context: Context): File {
+        val file = File(context.cacheDir, "black_frame.png")
+        if (!file.exists() || file.length() == 0L) {
+            val bmp = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
+            bmp.eraseColor(Color.BLACK)
+            FileOutputStream(file).use { out ->
+                bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+            }
+            bmp.recycle()
+        }
+        return file
+    }
+
+    private fun ensureSilentWavFile(context: Context): File {
+        val file = File(context.cacheDir, "silent_5s.wav")
+        val sampleRate = 44_100
+        val channels = 1
+        val bitsPerSample = 16
+        val numSamples = (sampleRate * (SILENT_WAV_DURATION_MS / 1000L)).toInt()
+        val dataSize = numSamples * channels * (bitsPerSample / 8)
+        val totalExpectedSize = 44L + dataSize.toLong()
+
+        if (!file.exists() || file.length() != totalExpectedSize) {
+            val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
+                put("RIFF".toByteArray(Charsets.US_ASCII))
+                putInt(36 + dataSize)
+                put("WAVE".toByteArray(Charsets.US_ASCII))
+                put("fmt ".toByteArray(Charsets.US_ASCII))
+                putInt(16) // PCM chunk size
+                putShort(1) // PCM format
+                putShort(channels.toShort())
+                putInt(sampleRate)
+                putInt(sampleRate * channels * (bitsPerSample / 8))
+                putShort((channels * (bitsPerSample / 8)).toShort())
+                putShort(bitsPerSample.toShort())
+                put("data".toByteArray(Charsets.US_ASCII))
+                putInt(dataSize)
+            }.array()
+
+            FileOutputStream(file).use { out ->
+                out.write(header)
+                val zeros = ByteArray(16 * 1024)
+                var remaining = dataSize
+                while (remaining > 0) {
+                    val toWrite = minOf(remaining, zeros.size)
+                    out.write(zeros, 0, toWrite)
+                    remaining -= toWrite
+                }
+            }
+        }
+        return file
+    }
+
     private fun cleanOldFiles(keepName: String?) {
         cacheDir.listFiles()?.forEach { file ->
             if (file.name != keepName) {
                 file.delete()
             }
         }
+    }
+
+    private companion object {
+        const val SILENT_WAV_DURATION_MS = 5000L
     }
 }

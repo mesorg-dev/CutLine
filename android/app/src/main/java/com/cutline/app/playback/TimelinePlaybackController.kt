@@ -15,6 +15,7 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
 import com.cutline.app.media.PrerenderState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -80,8 +81,10 @@ class TimelinePlaybackController(
     private val _previewBitmap = MutableStateFlow<Bitmap?>(null)
     val previewBitmap: StateFlow<Bitmap?> = _previewBitmap.asStateFlow()
 
-    private val _hasActiveVideo = MutableStateFlow(false)
-    val hasActiveVideo: StateFlow<Boolean> = _hasActiveVideo.asStateFlow()
+    private val _isVideoVisible = MutableStateFlow(false)
+    val isVideoVisible: StateFlow<Boolean> = _isVideoVisible.asStateFlow()
+
+    val hasActiveVideo: StateFlow<Boolean> = _isVideoVisible.asStateFlow()
 
     private val _videoSurfaceReady = MutableStateFlow(false)
     val videoSurfaceReady: StateFlow<Boolean> = _videoSurfaceReady.asStateFlow()
@@ -107,12 +110,14 @@ class TimelinePlaybackController(
     }
 
     private var attachedSurface: Surface? = null
-    private var videoExoPlayer: ExoPlayer? = null
+
+    // Ping-pong dual ExoPlayer instances: primary renders to TextureView, standby pre-cues next clip.
+    private var primaryPlayer: ExoPlayer? = null
+    private var standbyPlayer: ExoPlayer? = null
     private var activeVideoKey: String? = null
+    private var standbyVideoKey: String? = null
     private var activeVideoClipSpeed: Float = 1.0f
     private var activeVideoMuted: Boolean = false
-    private var prewarmedPlayer: ExoPlayer? = null
-    private var prewarmedClipKey: String? = null
 
     private val audioSlots = mutableMapOf<String, ActiveAudioSlot>()
 
@@ -136,7 +141,7 @@ class TimelinePlaybackController(
                         sourcePosMs = req.sourcePosMs,
                         exact = false,
                     )
-                    if (isActive && !_isPlaying.value && fastFrame != null) {
+                    if (isActive && !_isPlaying.value && _isVideoVisible.value && fastFrame != null) {
                         _previewBitmap.value = fastFrame
                     }
 
@@ -150,7 +155,7 @@ class TimelinePlaybackController(
                     sourcePosMs = req.sourcePosMs,
                     exact = true,
                 )
-                if (isActive && !_isPlaying.value && exactFrame != null) {
+                if (isActive && !_isPlaying.value && _isVideoVisible.value && exactFrame != null) {
                     _previewBitmap.value = exactFrame
                 }
             }
@@ -174,19 +179,26 @@ class TimelinePlaybackController(
         if (_isPlaying.value) {
             syncPlayback(_playheadMs.value, forceSeek = false)
         } else {
-            requestScrubPreview(_playheadMs.value, exactOnly = true)
+            val activeVideo = findActiveVideoClip(_playheadMs.value)
+            _isVideoVisible.value = activeVideo != null
+            if (activeVideo == null) {
+                _videoSurfaceReady.value = false
+                _previewBitmap.value = null
+            } else if (!_videoSurfaceReady.value) {
+                requestScrubPreview(_playheadMs.value, exactOnly = true)
+            }
         }
     }
 
     fun attachVideoSurface(surface: Surface) {
         attachedSurface = surface
-        videoExoPlayer?.setVideoSurface(surface)
+        primaryPlayer?.setVideoSurface(surface)
     }
 
     fun detachVideoSurface() {
         attachedSurface = null
         _videoSurfaceReady.value = false
-        videoExoPlayer?.setVideoSurface(null)
+        primaryPlayer?.setVideoSurface(null)
     }
 
     fun seekTo(ms: Long) {
@@ -200,14 +212,69 @@ class TimelinePlaybackController(
         }
     }
 
+    /**
+     * Steps the playhead instantaneously by [deltaFrames] using exact project FPS frame math
+     * and renders the paused target frame directly on ExoPlayer with [SeekParameters.EXACT].
+     */
     fun stepFrames(deltaFrames: Int) {
-        pause()
-        val fps = (snapshot?.meta?.fps ?: 30u).toLong().coerceAtLeast(1L)
-        val frameMs = (1000.0 / fps.toDouble()).roundToLong().coerceAtLeast(1L)
-        val maxDuration = snapshot?.totalDurationMs?.toLong() ?: 0L
-        val clamped = (_playheadMs.value + deltaFrames * frameMs).coerceIn(0L, maxDuration.coerceAtLeast(0L))
-        _playheadMs.value = clamped
-        requestScrubPreview(clamped, exactOnly = true)
+        if (_isPlaying.value) {
+            stopPlaybackLoopAndPausePlayers(preservePausedFrame = true)
+        }
+        scrubRequests.value = null
+
+        val fps = (snapshot?.meta?.fps ?: 30u).toDouble().coerceAtLeast(1.0)
+        val maxDurationMs = snapshot?.totalDurationMs?.toLong()?.coerceAtLeast(0L) ?: 0L
+        val currentFrame = (_playheadMs.value * fps / 1000.0).roundToLong()
+        val maxFrame = (maxDurationMs * fps / 1000.0).roundToLong()
+        val targetFrame = (currentFrame + deltaFrames.toLong()).coerceIn(0L, maxFrame)
+        val newPlayheadMs = (targetFrame * 1000.0 / fps).roundToLong().coerceIn(0L, maxDurationMs)
+
+        _playheadMs.value = newPlayheadMs
+
+        val activeVideo = findActiveVideoClip(newPlayheadMs)
+        if (activeVideo == null) {
+            _isVideoVisible.value = false
+            _videoSurfaceReady.value = false
+            _previewBitmap.value = null
+            primaryPlayer?.let {
+                it.playWhenReady = false
+                it.pause()
+            }
+            activeVideoKey = null
+            preCueNextVideo(afterTimeMs = newPlayheadMs)
+            return
+        }
+
+        _isVideoVisible.value = true
+        val key = clipKey(activeVideo)
+        val clipOffsetMs = (activeVideo.sourcePosMs - activeVideo.clip.sourceInMs.toLong()).coerceAtLeast(0L)
+
+        val player = if (activeVideoKey == key && primaryPlayer != null) {
+            primaryPlayer!!
+        } else {
+            acquirePlayerForClip(
+                activeVideo = activeVideo,
+                key = key,
+                clipOffsetMs = clipOffsetMs,
+                playWhenReady = false,
+                seekParameters = SeekParameters.EXACT,
+            )
+        }
+
+        attachedSurface?.let { player.setVideoSurface(it) }
+        player.playWhenReady = false
+        player.setSeekParameters(SeekParameters.EXACT)
+        player.seekTo(clipOffsetMs)
+
+        // Ensure paused Surface frame replaces any stale scrub Bitmap immediately once ready.
+        if (_videoSurfaceReady.value) {
+            _previewBitmap.value = null
+        }
+
+        val timeToEndMs = activeVideo.timelineEndMs - newPlayheadMs
+        if (timeToEndMs <= PRE_CUE_LOOKAHEAD_MS) {
+            preCueNextVideo(afterTimeMs = activeVideo.timelineEndMs)
+        }
     }
 
     fun togglePlayPause() {
@@ -259,13 +326,18 @@ class TimelinePlaybackController(
     }
 
     fun pause() {
-        playbackJob?.cancel()
-        playbackJob = null
-        _isPlaying.value = false
-        _playingPrerender.value = false
-        _videoSurfaceReady.value = false
-        pauseAndResetPlayers()
-        requestScrubPreview(_playheadMs.value, exactOnly = true)
+        val wasPlaying = _isPlaying.value
+        stopPlaybackLoopAndPausePlayers(preservePausedFrame = true)
+        val hasClip = findActiveVideoClip(_playheadMs.value) != null
+        _isVideoVisible.value = hasClip
+        if (!hasClip) {
+            _videoSurfaceReady.value = false
+            _previewBitmap.value = null
+        } else if (!wasPlaying && !_videoSurfaceReady.value) {
+            requestScrubPreview(_playheadMs.value, exactOnly = true)
+        } else if (hasClip && _videoSurfaceReady.value) {
+            _previewBitmap.value = null
+        }
     }
 
     fun release() {
@@ -274,6 +346,7 @@ class TimelinePlaybackController(
         scrubCollectorJob?.cancel()
         scrubCollectorJob = null
         _isPlaying.value = false
+        _isVideoVisible.value = false
         releaseAllPlayers()
         scope.launch(Dispatchers.IO) {
             retrieverMutex.withLock {
@@ -282,6 +355,24 @@ class TimelinePlaybackController(
             }
         }
         frameCache.evictAll()
+    }
+
+    private fun stopPlaybackLoopAndPausePlayers(preservePausedFrame: Boolean) {
+        playbackJob?.cancel()
+        playbackJob = null
+        _isPlaying.value = false
+        _playingPrerender.value = false
+        if (!preservePausedFrame) {
+            _videoSurfaceReady.value = false
+        }
+        primaryPlayer?.let {
+            it.playWhenReady = false
+            it.pause()
+        }
+        standbyPlayer?.let {
+            it.playWhenReady = false
+        }
+        releaseAllAudioSlots()
     }
 
     private fun resolveVideoPath(asset: FfiMediaAsset): String {
@@ -297,6 +388,9 @@ class TimelinePlaybackController(
         return clip.sourceInMs.toLong() +
             ((playheadMs - start) * clip.speed.toDouble()).roundToLong()
     }
+
+    private fun clipKey(ref: ActiveClipRef): String =
+        "${ref.clip.id}:${ref.mediaPath}:${ref.clip.sourceInMs}:${ref.clip.sourceOutMs}"
 
     private fun findActiveVideoClip(timeMs: Long): ActiveClipRef? {
         val current = snapshot ?: return null
@@ -391,14 +485,14 @@ class TimelinePlaybackController(
     private fun requestScrubPreview(timeMs: Long, exactOnly: Boolean) {
         val activeVideo = findActiveVideoClip(timeMs)
         if (activeVideo == null) {
-            _hasActiveVideo.value = false
+            _isVideoVisible.value = false
             _videoSurfaceReady.value = false
             _previewBitmap.value = null
             scrubRequests.value = null
             return
         }
 
-        _hasActiveVideo.value = true
+        _isVideoVisible.value = true
         val bucketMs = if (exactOnly) {
             activeVideo.sourcePosMs
         } else {
@@ -472,19 +566,20 @@ class TimelinePlaybackController(
         }
     }
 
-    private fun syncPlayback(timeMs: Long, forceSeek: Boolean) {
-        val ready = prerenderReady
+    private fun activeReadyPrerender(timeMs: Long): PrerenderState.Ready? {
+        val ready = prerenderReady ?: return null
         val rev = snapshot?.timelineRevision ?: 0uL
-        val workArea = snapshot?.workArea
-        val canUsePrerender = ready != null &&
-            ready.revision == rev &&
-            workArea != null &&
-            ready.startMs == workArea.startMs.toLong() &&
-            ready.endMs == workArea.endMs.toLong() &&
-            timeMs in ready.startMs until ready.endMs &&
-            File(ready.filePath).exists()
+        val workArea = snapshot?.workArea ?: return null
+        if (ready.revision != rev) return null
+        if (ready.startMs != workArea.startMs.toLong() || ready.endMs != workArea.endMs.toLong()) return null
+        if (timeMs !in ready.startMs until ready.endMs) return null
+        if (!File(ready.filePath).exists()) return null
+        return ready
+    }
 
-        if (canUsePrerender && ready != null) {
+    private fun syncPlayback(timeMs: Long, forceSeek: Boolean) {
+        val ready = activeReadyPrerender(timeMs)
+        if (ready != null) {
             _playingPrerender.value = true
             releaseAllAudioSlots()
             syncPrerenderVideo(ready, timeMs, forceSeek)
@@ -500,14 +595,15 @@ class TimelinePlaybackController(
         timeMs: Long,
         forceSeek: Boolean,
     ) {
-        _hasActiveVideo.value = true
+        _isVideoVisible.value = true
         val key = "prerender:${ready.revision}:${ready.filePath}"
         val offsetMs = (timeMs - ready.startMs).coerceAtLeast(0L)
-        val player = ensureVideoPlayer()
+        val player = ensurePrimaryPlayer()
 
         if (activeVideoKey != key) {
             activeVideoKey = key
             _videoSurfaceReady.value = false
+            player.setSeekParameters(SeekParameters.DEFAULT)
             val item = MediaItem.fromUri(Uri.fromFile(File(ready.filePath)))
             player.setMediaItem(item)
             player.playbackParameters = PlaybackParameters(1.0f)
@@ -516,6 +612,7 @@ class TimelinePlaybackController(
             player.prepare()
             player.playWhenReady = true
         } else {
+            player.setSeekParameters(SeekParameters.DEFAULT)
             if (forceSeek) {
                 player.seekTo(offsetMs)
             }
@@ -528,69 +625,36 @@ class TimelinePlaybackController(
     private fun syncLiveVideo(timeMs: Long, forceSeek: Boolean) {
         val activeVideo = findActiveVideoClip(timeMs)
         if (activeVideo == null) {
-            _hasActiveVideo.value = false
+            // In a gap: hide video layer immediately and pre-cue the next clip on standby.
+            _isVideoVisible.value = false
             _videoSurfaceReady.value = false
             _previewBitmap.value = null
-            videoExoPlayer?.let {
+            primaryPlayer?.let {
                 it.playWhenReady = false
                 it.pause()
             }
             activeVideoKey = null
-            prewarmNextVideo(timeMs)
+            preCueNextVideo(afterTimeMs = timeMs)
             return
         }
 
-        _hasActiveVideo.value = true
-        val key = "${activeVideo.clip.id}:${activeVideo.mediaPath}:${activeVideo.clip.sourceInMs}:${activeVideo.clip.sourceOutMs}"
+        _isVideoVisible.value = true
+        val key = clipKey(activeVideo)
         val clipOffsetMs = (activeVideo.sourcePosMs - activeVideo.clip.sourceInMs.toLong()).coerceAtLeast(0L)
         val speed = activeVideo.clip.speed.coerceIn(0.25f, 4.0f)
         val muted = activeVideo.track.muted
 
         if (activeVideoKey != key) {
-            // Promote prewarmed ExoPlayer if it already buffered this exact clip!
-            if (prewarmedClipKey == key && prewarmedPlayer != null) {
-                val old = videoExoPlayer
-                val promoted = prewarmedPlayer!!
-                prewarmedPlayer = null
-                prewarmedClipKey = null
-
-                old?.setVideoSurface(null)
-                old?.release()
-
-                videoExoPlayer = promoted
-                attachedSurface?.let { promoted.setVideoSurface(it) }
-                activeVideoKey = key
-                activeVideoClipSpeed = speed
-                activeVideoMuted = muted
-                _videoSurfaceReady.value = false
-                promoted.playbackParameters = PlaybackParameters(speed)
-                promoted.volume = if (muted) 0f else 1f
-                if (clipOffsetMs > 0L) {
-                    promoted.seekTo(clipOffsetMs)
-                }
-                promoted.playWhenReady = true
-            } else {
-                val player = ensureVideoPlayer()
-                activeVideoKey = key
-                activeVideoClipSpeed = speed
-                activeVideoMuted = muted
-                _videoSurfaceReady.value = false
-
-                val item = buildClippedMediaItem(
-                    path = activeVideo.mediaPath,
-                    sourceInMs = activeVideo.clip.sourceInMs.toLong(),
-                    sourceOutMs = activeVideo.clip.sourceOutMs.toLong(),
-                )
-                player.setMediaItem(item)
-                player.playbackParameters = PlaybackParameters(speed)
-                player.volume = if (muted) 0f else 1f
-                player.seekTo(clipOffsetMs)
-                player.prepare()
-                player.playWhenReady = true
-            }
-            prewarmNextVideo(activeVideo.timelineEndMs)
+            acquirePlayerForClip(
+                activeVideo = activeVideo,
+                key = key,
+                clipOffsetMs = clipOffsetMs,
+                playWhenReady = true,
+                seekParameters = SeekParameters.DEFAULT,
+            )
         } else {
-            val player = videoExoPlayer ?: return
+            val player = ensurePrimaryPlayer()
+            player.setSeekParameters(SeekParameters.DEFAULT)
             if (abs(activeVideoClipSpeed - speed) > 0.01f) {
                 activeVideoClipSpeed = speed
                 player.playbackParameters = PlaybackParameters(speed)
@@ -606,46 +670,125 @@ class TimelinePlaybackController(
                 player.playWhenReady = true
             }
         }
-    }
 
-    private fun prewarmNextVideo(afterMs: Long) {
-        val next = findNextVideoClip(afterMs) ?: return
-        val nextKey = "${next.clip.id}:${next.mediaPath}:${next.clip.sourceInMs}:${next.clip.sourceOutMs}"
-        if (nextKey == activeVideoKey || nextKey == prewarmedClipKey) return
-
-        prewarmedPlayer?.release()
-        val warm = ExoPlayer.Builder(appContext).build().apply {
-            playWhenReady = false
-            val item = buildClippedMediaItem(
-                path = next.mediaPath,
-                sourceInMs = next.clip.sourceInMs.toLong(),
-                sourceOutMs = next.clip.sourceOutMs.toLong(),
-            )
-            setMediaItem(item)
-            playbackParameters = PlaybackParameters(next.clip.speed.coerceIn(0.25f, 4.0f))
-            volume = if (next.track.muted) 0f else 1f
-            prepare()
+        // Pre-cue the upcoming clip on standby ~500 ms before the current clip ends.
+        val timeToEndMs = activeVideo.timelineEndMs - timeMs
+        if (timeToEndMs <= PRE_CUE_LOOKAHEAD_MS) {
+            preCueNextVideo(afterTimeMs = activeVideo.timelineEndMs)
         }
-        prewarmedPlayer = warm
-        prewarmedClipKey = nextKey
     }
 
-    private fun ensureVideoPlayer(): ExoPlayer {
-        videoExoPlayer?.let { existing ->
+    /**
+     * Promotes [standbyPlayer] via ping-pong surface swap if it already pre-cued [key],
+     * avoiding codec teardown/reinit at cut boundaries.
+     */
+    private fun acquirePlayerForClip(
+        activeVideo: ActiveClipRef,
+        key: String,
+        clipOffsetMs: Long,
+        playWhenReady: Boolean,
+        seekParameters: SeekParameters,
+    ): ExoPlayer {
+        val speed = activeVideo.clip.speed.coerceIn(0.25f, 4.0f)
+        val muted = activeVideo.track.muted
+
+        if (standbyVideoKey == key && standbyPlayer != null) {
+            val oldPrimary = primaryPlayer
+            val promoted = standbyPlayer!!
+            oldPrimary?.let { old ->
+                old.playWhenReady = false
+                old.pause()
+                old.setVideoSurface(null)
+            }
+            primaryPlayer = promoted
+            standbyPlayer = oldPrimary
+            standbyVideoKey = activeVideoKey
+
+            activeVideoKey = key
+            activeVideoClipSpeed = speed
+            activeVideoMuted = muted
+            _videoSurfaceReady.value = true
+
+            attachedSurface?.let { promoted.setVideoSurface(it) }
+            promoted.setSeekParameters(seekParameters)
+            promoted.playbackParameters = PlaybackParameters(speed)
+            promoted.volume = if (muted) 0f else 1f
+            // Preserve the pre-cued buffered frame at sourceInMs unless starting deep inside the clip.
+            if (clipOffsetMs > CUT_SEEK_TOLERANCE_MS || seekParameters == SeekParameters.EXACT) {
+                promoted.seekTo(clipOffsetMs)
+            }
+            promoted.playWhenReady = playWhenReady
+            return promoted
+        }
+
+        val player = ensurePrimaryPlayer()
+        activeVideoKey = key
+        activeVideoClipSpeed = speed
+        activeVideoMuted = muted
+        _videoSurfaceReady.value = false
+
+        val item = buildClippedMediaItem(
+            path = activeVideo.mediaPath,
+            sourceInMs = activeVideo.clip.sourceInMs.toLong(),
+            sourceOutMs = activeVideo.clip.sourceOutMs.toLong(),
+        )
+        player.setSeekParameters(seekParameters)
+        player.setMediaItem(item)
+        player.playbackParameters = PlaybackParameters(speed)
+        player.volume = if (muted) 0f else 1f
+        player.seekTo(clipOffsetMs)
+        player.prepare()
+        player.playWhenReady = playWhenReady
+        return player
+    }
+
+    private fun preCueNextVideo(afterTimeMs: Long) {
+        val next = findNextVideoClip(afterTimeMs) ?: return
+        val nextKey = clipKey(next)
+        if (nextKey == activeVideoKey || nextKey == standbyVideoKey) return
+
+        val standby = standbyPlayer ?: createVideoPlayer().also { standbyPlayer = it }
+        standby.playWhenReady = false
+        standby.pause()
+        standby.setVideoSurface(null)
+        standby.setSeekParameters(SeekParameters.DEFAULT)
+        val item = buildClippedMediaItem(
+            path = next.mediaPath,
+            sourceInMs = next.clip.sourceInMs.toLong(),
+            sourceOutMs = next.clip.sourceOutMs.toLong(),
+        )
+        standby.setMediaItem(item)
+        standby.playbackParameters = PlaybackParameters(next.clip.speed.coerceIn(0.25f, 4.0f))
+        standby.volume = if (next.track.muted) 0f else 1f
+        standby.seekTo(0L)
+        standby.prepare()
+        standbyVideoKey = nextKey
+    }
+
+    private fun ensurePrimaryPlayer(): ExoPlayer {
+        primaryPlayer?.let { existing ->
             attachedSurface?.let { existing.setVideoSurface(it) }
             return existing
         }
-        return ExoPlayer.Builder(appContext).build().apply {
+        return createVideoPlayer().also { created ->
+            attachedSurface?.let { created.setVideoSurface(it) }
+            primaryPlayer = created
+        }
+    }
+
+    private fun createVideoPlayer(): ExoPlayer {
+        lateinit var created: ExoPlayer
+        created = ExoPlayer.Builder(appContext).build().apply {
             addListener(object : Player.Listener {
                 override fun onRenderedFirstFrame() {
-                    if (_isPlaying.value) {
+                    if (created === primaryPlayer && _isVideoVisible.value) {
                         _videoSurfaceReady.value = true
+                        _previewBitmap.value = null
                     }
                 }
             })
-            attachedSurface?.let { setVideoSurface(it) }
-            videoExoPlayer = this
         }
+        return created
     }
 
     private fun syncLiveAudio(timeMs: Long, forceSeek: Boolean) {
@@ -731,17 +874,6 @@ class TimelinePlaybackController(
             .build()
     }
 
-    private fun pauseAndResetPlayers() {
-        videoExoPlayer?.let {
-            it.playWhenReady = false
-            it.pause()
-        }
-        prewarmedPlayer?.let {
-            it.playWhenReady = false
-        }
-        releaseAllAudioSlots()
-    }
-
     private fun releaseAllAudioSlots() {
         audioSlots.values.forEach { slot ->
             slot.player.playWhenReady = false
@@ -752,13 +884,14 @@ class TimelinePlaybackController(
 
     private fun releaseAllPlayers() {
         releaseAllAudioSlots()
-        videoExoPlayer?.setVideoSurface(null)
-        videoExoPlayer?.release()
-        videoExoPlayer = null
+        primaryPlayer?.setVideoSurface(null)
+        primaryPlayer?.release()
+        primaryPlayer = null
         activeVideoKey = null
-        prewarmedPlayer?.release()
-        prewarmedPlayer = null
-        prewarmedClipKey = null
+        standbyPlayer?.setVideoSurface(null)
+        standbyPlayer?.release()
+        standbyPlayer = null
+        standbyVideoKey = null
     }
 
     private fun frameCacheKey(assetId: String, bucketMs: Long, exact: Boolean): String =
@@ -779,5 +912,7 @@ class TimelinePlaybackController(
         const val SCRUB_THROTTLE_MS = 55L
         const val EXACT_DEBOUNCE_MS = 150L
         const val MAX_RETRIEVER_POOL = 6
+        const val PRE_CUE_LOOKAHEAD_MS = 500L
+        const val CUT_SEEK_TOLERANCE_MS = 40L
     }
 }
