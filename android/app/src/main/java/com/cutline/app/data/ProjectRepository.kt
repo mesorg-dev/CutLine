@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
+import com.cutline.app.logging.CutlineLogger
 import uniffi.cutline_ffi.EditorSession
 import uniffi.cutline_ffi.FfiAudioAnalysis
 import uniffi.cutline_ffi.FfiBeatFocus
@@ -40,9 +41,13 @@ class ProjectRepository(context: Context) {
         }
     }
 
-    fun getCoreVersion(): String = coreVersion()
+    fun getCoreVersion(): String = runCatching { coreVersion() }
+        .onFailure { CutlineLogger.e("ProjectRepo", "coreVersion() failed", it) }
+        .getOrDefault("0.1.0")
 
-    fun getResolutionPresets(): List<ResolutionPresetInfo> = listProjectPresets()
+    fun getResolutionPresets(): List<ResolutionPresetInfo> = runCatching { listProjectPresets() }
+        .onFailure { CutlineLogger.e("ProjectRepo", "listProjectPresets() failed", it) }
+        .getOrDefault(emptyList())
 
     fun loadProjects(): List<FfiProjectMeta> {
         val files = projectsDir.listFiles { file ->
@@ -54,6 +59,8 @@ class ProjectRepository(context: Context) {
                 runCatching {
                     val json = file.readText(Charsets.UTF_8)
                     parseProjectMeta(json)
+                }.onFailure { err ->
+                    CutlineLogger.w("ProjectRepo", "Failed to parse project file ${file.name}", err)
                 }.getOrNull()
             }
             .sortedByDescending { it.updatedAtMs }
@@ -76,10 +83,13 @@ class ProjectRepository(context: Context) {
             )
             val meta = parseProjectMeta(json)
             projectFile(meta.id).writeText(json, Charsets.UTF_8)
+            CutlineLogger.i("ProjectRepo", "Created project id=${meta.id} (${width}x$height @ $fps)")
             Result.success(meta)
         } catch (e: FfiException) {
+            CutlineLogger.logFfiError("ProjectRepo", "createProjectJson", e)
             Result.failure(IllegalArgumentException(ffiMessage(e), e))
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
+            CutlineLogger.e("ProjectRepo", "createAndSaveProject failed", e)
             Result.failure(e)
         }
     }
@@ -87,10 +97,14 @@ class ProjectRepository(context: Context) {
     fun openSession(projectId: String): Result<EditorSession> {
         return try {
             val json = projectFile(projectId).readText(Charsets.UTF_8)
-            Result.success(EditorSession.fromJson(json))
+            val session = EditorSession.fromJson(json)
+            CutlineLogger.i("ProjectRepo", "Opened EditorSession for project=$projectId")
+            Result.success(session)
         } catch (e: FfiException) {
+            CutlineLogger.logFfiError("ProjectRepo", "openSession($projectId)", e)
             Result.failure(IllegalStateException(ffiMessage(e), e))
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
+            CutlineLogger.e("ProjectRepo", "openSession($projectId) failed", e)
             Result.failure(e)
         }
     }
@@ -98,12 +112,19 @@ class ProjectRepository(context: Context) {
     fun saveProjectJson(projectId: String, json: String): Result<Unit> {
         return runCatching {
             projectFile(projectId).writeText(json, Charsets.UTF_8)
+        }.onFailure { err ->
+            CutlineLogger.e("ProjectRepo", "Failed to save project $projectId", err)
         }
     }
 
     fun deleteProject(projectId: String): Boolean {
         val targetFile = projectFile(projectId)
-        return if (targetFile.exists()) targetFile.delete() else false
+        val deleted = runCatching {
+            if (targetFile.exists()) targetFile.delete() else false
+        }.onFailure { err ->
+            CutlineLogger.e("ProjectRepo", "Failed to delete project $projectId", err)
+        }.getOrDefault(false)
+        return deleted
     }
 
     fun getRecommendedBitrates(meta: FfiProjectMeta): ProjectBitrateEstimate {

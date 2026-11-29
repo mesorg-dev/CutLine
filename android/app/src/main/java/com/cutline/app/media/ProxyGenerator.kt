@@ -18,6 +18,7 @@ import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
 import androidx.media3.transformer.VideoEncoderSettings
+import com.cutline.app.logging.CutlineLogger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -67,8 +68,11 @@ class ProxyGenerator(
     private val queue = ConcurrentLinkedQueue<ProxyRequest>()
     private var workerJob: Job? = null
     private var activeTransformer: Transformer? = null
+    @Volatile
+    private var isReleased: Boolean = false
 
     fun syncInitialAssets(assets: List<FfiMediaAsset>) {
+        if (isReleased) return
         val current = _statuses.value.toMutableMap()
         assets.forEach { asset ->
             val path = asset.proxyPath
@@ -82,6 +86,7 @@ class ProxyGenerator(
     }
 
     fun enqueue(asset: FfiMediaAsset, config: FfiProxyConfig) {
+        if (isReleased) return
         if (queue.any { it.asset.id == asset.id }) return
         queue.add(ProxyRequest(asset, config))
         setStatus(asset.id, ProxyJobStatus.Generating(0))
@@ -94,8 +99,10 @@ class ProxyGenerator(
         workerJob?.cancel()
         workerJob = null
         queue.clear()
-        runCatching { activeTransformer?.cancel() }
-        activeTransformer = null
+        scope.launch(Dispatchers.Main) {
+            runCatching { activeTransformer?.cancel() }
+            activeTransformer = null
+        }
 
         val files = proxiesDir.listFiles().orEmpty()
         var deletedBytes = 0L
@@ -104,6 +111,7 @@ class ProxyGenerator(
             f.delete()
         }
         _statuses.value = _statuses.value.mapValues { ProxyJobStatus.Idle }
+        CutlineLogger.i("Proxy", "Cleared proxy cache (${deletedBytes / 1024} KB)")
         return deletedBytes
     }
 
@@ -112,6 +120,7 @@ class ProxyGenerator(
     }
 
     fun release() {
+        isReleased = true
         workerJob?.cancel()
         workerJob = null
         queue.clear()
@@ -120,15 +129,19 @@ class ProxyGenerator(
     }
 
     private fun startWorker() {
+        if (isReleased) return
         workerJob = scope.launch(Dispatchers.Main) {
-            while (isActive) {
+            while (isActive && !isReleased) {
                 val next = queue.poll() ?: break
+                CutlineLogger.i("Proxy", "Generating proxy for asset=${next.asset.id}")
                 runCatching {
                     transcodeProxy(next.asset, next.config)
                 }.onSuccess { outFile ->
+                    CutlineLogger.i("Proxy", "Proxy ready for asset=${next.asset.id}")
                     setStatus(next.asset.id, ProxyJobStatus.Ready(outFile.absolutePath))
                     onProxyReady(next.asset.id, outFile.absolutePath)
                 }.onFailure { err ->
+                    CutlineLogger.e("Proxy", "Proxy failed for asset=${next.asset.id}", err)
                     setStatus(
                         next.asset.id,
                         ProxyJobStatus.Failed(err.message ?: "Ошибка создания прокси"),
@@ -142,6 +155,11 @@ class ProxyGenerator(
         asset: FfiMediaAsset,
         config: FfiProxyConfig,
     ): File {
+        if (isReleased) error("ProxyGenerator released")
+        val sourceFile = File(asset.sourcePath)
+        if (!sourceFile.exists()) {
+            error("Исходный файл не найден: ${asset.displayName}")
+        }
         val targetFile = File(proxiesDir, "${asset.id}_proxy.mp4")
         val tempFile = File(proxiesDir, "${asset.id}_proxy.tmp.mp4")
         if (tempFile.exists()) tempFile.delete()
@@ -167,7 +185,7 @@ class ProxyGenerator(
             }
         }
 
-        val mediaItem = MediaItem.fromUri(Uri.fromFile(File(asset.sourcePath)))
+        val mediaItem = MediaItem.fromUri(Uri.fromFile(sourceFile))
         val editedItem = EditedMediaItem.Builder(mediaItem)
             .setEffects(Effects(emptyList(), videoEffects))
             .build()
@@ -192,7 +210,12 @@ class ProxyGenerator(
                         progressJob?.cancel()
                         activeTransformer = null
                         if (targetFile.exists()) targetFile.delete()
-                        tempFile.renameTo(targetFile)
+                        if (!tempFile.renameTo(targetFile)) {
+                            runCatching {
+                                tempFile.copyTo(targetFile, overwrite = true)
+                                tempFile.delete()
+                            }
+                        }
                         if (cont.isActive) cont.resume(Result.success(targetFile))
                     }
 
@@ -210,12 +233,19 @@ class ProxyGenerator(
                 .build()
 
             activeTransformer = transformer
-            transformer.start(editedItem, tempFile.absolutePath)
+            runCatching {
+                transformer.start(editedItem, tempFile.absolutePath)
+            }.onFailure { err ->
+                activeTransformer = null
+                tempFile.delete()
+                if (cont.isActive) cont.resume(Result.failure(err))
+                return@suspendCancellableCoroutine
+            }
 
             val holder = ProgressHolder()
             progressJob = scope.launch(Dispatchers.Main) {
-                while (isActive) {
-                    val state = transformer.getProgress(holder)
+                while (isActive && !isReleased) {
+                    val state = runCatching { transformer.getProgress(holder) }.getOrDefault(Transformer.PROGRESS_STATE_UNAVAILABLE)
                     if (state == Transformer.PROGRESS_STATE_AVAILABLE) {
                         setStatus(asset.id, ProxyJobStatus.Generating(holder.progress.coerceIn(0, 99)))
                     }

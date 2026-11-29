@@ -22,6 +22,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.MovieCreation
+import androidx.compose.material.icons.outlined.Terminal
+import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -59,6 +61,10 @@ import java.util.Locale
 fun ProjectsScreen(
     coreVersion: String,
     projects: List<FfiProjectMeta>,
+    hasUnreadCrash: Boolean = false,
+    onDismissCrashBanner: () -> Unit = {},
+    onOpenCrashLog: () -> Unit = {},
+    onOpenLogsClick: () -> Unit = {},
     onNewProjectClick: () -> Unit,
     onOpenProject: (FfiProjectMeta) -> Unit,
     onDeleteProject: (FfiProjectMeta) -> Unit,
@@ -94,6 +100,19 @@ fun ProjectsScreen(
                             }
                         }
                     },
+                    actions = {
+                        IconButton(onClick = onOpenLogsClick) {
+                            Icon(
+                                imageVector = Icons.Outlined.Terminal,
+                                contentDescription = "Логи",
+                                tint = if (hasUnreadCrash) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                            )
+                        }
+                    },
                     colors = TopAppBarDefaults.topAppBarColors(
                         containerColor = MaterialTheme.colorScheme.background,
                     ),
@@ -116,35 +135,49 @@ fun ProjectsScreen(
             )
         },
     ) { innerPadding ->
-        if (projects.isEmpty()) {
-            EmptyProjectsState(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-                    .padding(horizontal = 24.dp),
-            )
-        } else {
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding),
-                contentPadding = PaddingValues(
-                    start = 16.dp,
-                    end = 16.dp,
-                    top = 16.dp,
-                    bottom = 96.dp,
-                ),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                items(
-                    items = projects,
-                    key = { it.id },
-                ) { project ->
-                    ProjectCard(
-                        project = project,
-                        onClick = { onOpenProject(project) },
-                        onDeleteClick = { projectPendingDelete = project },
-                    )
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding),
+        ) {
+            if (hasUnreadCrash) {
+                CrashBanner(
+                    onOpenLog = onOpenCrashLog,
+                    onDismiss = onDismissCrashBanner,
+                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp),
+                )
+            }
+
+            if (projects.isEmpty()) {
+                EmptyProjectsState(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(horizontal = 24.dp),
+                )
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentPadding = PaddingValues(
+                        start = 16.dp,
+                        end = 16.dp,
+                        top = 16.dp,
+                        bottom = 96.dp,
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    items(
+                        items = projects,
+                        key = { it.id },
+                    ) { project ->
+                        ProjectCard(
+                            project = project,
+                            onClick = { onOpenProject(project) },
+                            onDeleteClick = { projectPendingDelete = project },
+                        )
+                    }
                 }
             }
         }
@@ -181,6 +214,59 @@ fun ProjectsScreen(
                 }
             },
         )
+    }
+}
+
+@Composable
+private fun CrashBanner(
+    onOpenLog: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.errorContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f)),
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        Column(
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.WarningAmber,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onErrorContainer,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = "Предыдущий запуск завершился ошибкой",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                )
+            }
+            Row(
+                horizontalArrangement = Arrangement.End,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                TextButton(onClick = onDismiss) {
+                    Text(
+                        text = "Скрыть",
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                    )
+                }
+                TextButton(onClick = onOpenLog) {
+                    Text(
+                        text = "Открыть лог",
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                    )
+                }
+            }
+        }
     }
 }
 

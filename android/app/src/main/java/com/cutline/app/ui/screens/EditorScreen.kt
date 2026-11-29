@@ -47,10 +47,12 @@ import androidx.compose.material.icons.outlined.FilterCenterFocus
 import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.HighQuality
 import androidx.compose.material.icons.outlined.Layers
+import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.MovieFilter
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Speed
+import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.Videocam
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
@@ -96,6 +98,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.cutline.app.data.ProjectRepository
+import com.cutline.app.logging.CutlineLogger
 import com.cutline.app.media.MediaImporter
 import com.cutline.app.media.PrerenderState
 import com.cutline.app.media.ProxyGenerator
@@ -120,6 +123,7 @@ import kotlin.math.abs
 fun EditorScreen(
     projectId: String,
     repository: ProjectRepository,
+    onOpenLogs: () -> Unit = {},
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -163,18 +167,28 @@ fun EditorScreen(
     var showProxySheet by remember { mutableStateOf(false) }
     var showSpeedDialog by remember { mutableStateOf(false) }
     var showTrackMenu by remember { mutableStateOf(false) }
+    var showEditorMenu by remember { mutableStateOf(false) }
+    var isSessionDisposed by remember(session) { mutableStateOf(false) }
 
     fun autosaveAsync() {
+        if (isSessionDisposed) return
         val jsonResult = runCatching { session.exportJson() }
         jsonResult.onSuccess { json ->
             scope.launch(Dispatchers.IO) {
                 repository.saveProjectJson(projectId, json)
             }
+        }.onFailure { err ->
+            CutlineLogger.logFfiError("EditorScreen", "exportJson", err)
         }
     }
 
     fun refreshSnapshot(saveAfter: Boolean = false) {
-        snapshot = session.getSnapshot()
+        if (isSessionDisposed) return
+        runCatching {
+            snapshot = session.getSnapshot()
+        }.onFailure { err ->
+            CutlineLogger.logFfiError("EditorScreen", "getSnapshot", err)
+        }
         if (saveAfter) {
             autosaveAsync()
         }
@@ -209,11 +223,12 @@ fun EditorScreen(
 
     LaunchedEffect(snapshot, useProxies, prerenderState) {
         prerenderer.invalidateIfNeeded(snapshot.timelineRevision, snapshot.workArea)
+        val area = snapshot.workArea
         val ready = (prerenderState as? PrerenderState.Ready)?.takeIf {
             it.revision == snapshot.timelineRevision &&
-                snapshot.workArea != null &&
-                it.startMs == snapshot.workArea!!.startMs.toLong() &&
-                it.endMs == snapshot.workArea!!.endMs.toLong()
+                area != null &&
+                it.startMs == area.startMs.toLong() &&
+                it.endMs == area.endMs.toLong()
         }
         playbackController.updatePlaybackContext(
             nextSnapshot = snapshot,
@@ -231,15 +246,17 @@ fun EditorScreen(
 
     DisposableEffect(session) {
         onDispose {
+            isSessionDisposed = true
             playbackController.release()
             prerenderer.release()
             proxyGenerator.release()
             thumbnailCache.clear()
-            session.close()
+            runCatching { session.close() }
         }
     }
 
     fun showError(err: Throwable) {
+        CutlineLogger.e("EditorScreen", "Operation error: ${err.message}", err)
         val msg = when (err) {
             is FfiException.Validation -> err.reason
             is FfiException.Serialization -> err.reason
@@ -416,9 +433,11 @@ fun EditorScreen(
                         IconButton(
                             onClick = {
                                 playbackController.pause()
-                                if (session.undo()) {
-                                    refreshSnapshot(saveAfter = true)
-                                }
+                                runCatching {
+                                    if (session.undo()) {
+                                        refreshSnapshot(saveAfter = true)
+                                    }
+                                }.onFailure { showError(it) }
                             },
                             enabled = snapshot.canUndo,
                         ) {
@@ -430,9 +449,11 @@ fun EditorScreen(
                         IconButton(
                             onClick = {
                                 playbackController.pause()
-                                if (session.redo()) {
-                                    refreshSnapshot(saveAfter = true)
-                                }
+                                runCatching {
+                                    if (session.redo()) {
+                                        refreshSnapshot(saveAfter = true)
+                                    }
+                                }.onFailure { showError(it) }
                             },
                             enabled = snapshot.canRedo,
                         ) {
@@ -465,6 +486,32 @@ fun EditorScreen(
                                 style = MaterialTheme.typography.labelMedium,
                             )
                         }
+                        Box {
+                            IconButton(onClick = { showEditorMenu = true }) {
+                                Icon(
+                                    imageVector = Icons.Outlined.MoreVert,
+                                    contentDescription = "Меню",
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = showEditorMenu,
+                                onDismissRequest = { showEditorMenu = false },
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Логи и диагностика") },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Terminal,
+                                            contentDescription = null,
+                                        )
+                                    },
+                                    onClick = {
+                                        showEditorMenu = false
+                                        onOpenLogs()
+                                    },
+                                )
+                            }
+                        }
                     },
                     colors = TopAppBarDefaults.topAppBarColors(
                         containerColor = MaterialTheme.colorScheme.background,
@@ -491,8 +538,10 @@ fun EditorScreen(
                 onOpenTrackMenu = { showTrackMenu = true },
                 onAddTrack = { kind ->
                     showTrackMenu = false
-                    session.addTrack(kind)
-                    refreshSnapshot(saveAfter = true)
+                    runCatching {
+                        session.addTrack(kind)
+                        refreshSnapshot(saveAfter = true)
+                    }.onFailure { showError(it) }
                 },
                 onOpenSlicer = {
                     playbackController.pause()
@@ -568,9 +617,14 @@ fun EditorScreen(
                                         w: Int,
                                         h: Int,
                                     ) {
-                                        val created = Surface(st)
-                                        surface = created
-                                        playbackController.attachVideoSurface(created)
+                                        runCatching {
+                                            surface?.release()
+                                            val created = Surface(st)
+                                            surface = created
+                                            playbackController.attachVideoSurface(created)
+                                        }.onFailure { err ->
+                                            CutlineLogger.e("EditorScreen", "Surface attach failed", err)
+                                        }
                                     }
 
                                     override fun onSurfaceTextureSizeChanged(
@@ -581,7 +635,7 @@ fun EditorScreen(
 
                                     override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
                                         playbackController.detachVideoSurface()
-                                        surface?.release()
+                                        runCatching { surface?.release() }
                                         surface = null
                                         return true
                                     }
@@ -659,8 +713,10 @@ fun EditorScreen(
                 },
                 onClearWorkArea = {
                     prerenderer.cancel()
-                    session.clearWorkArea()
-                    refreshSnapshot(saveAfter = true)
+                    runCatching {
+                        session.clearWorkArea()
+                        refreshSnapshot(saveAfter = true)
+                    }.onFailure { showError(it) }
                 },
                 onPrerenderAction = {
                     if (prerenderState is PrerenderState.Rendering) {
@@ -711,7 +767,8 @@ fun EditorScreen(
                 },
                 onBeginGesture = {
                     playbackController.pause()
-                    session.beginGesture()
+                    runCatching { session.beginGesture() }
+                        .onFailure { CutlineLogger.logFfiError("EditorScreen", "beginGesture", it) }
                 },
                 onMoveClip = { clipId, targetTrackId, reqStartMs, thresholdMs ->
                     runCatching {
@@ -725,6 +782,8 @@ fun EditorScreen(
                         )
                         refreshSnapshot(saveAfter = false)
                         fb
+                    }.onFailure {
+                        CutlineLogger.logFfiError("EditorScreen", "moveClip", it)
                     }.getOrNull()
                 },
                 onTrimClip = { clipId, edge, reqMs, thresholdMs ->
@@ -739,14 +798,18 @@ fun EditorScreen(
                         )
                         refreshSnapshot(saveAfter = false)
                         fb
+                    }.onFailure {
+                        CutlineLogger.logFfiError("EditorScreen", "trimClip", it)
                     }.getOrNull()
                 },
                 onEndGesture = {
                     refreshSnapshot(saveAfter = true)
                 },
                 onCancelGesture = {
-                    session.cancelGesture()
-                    refreshSnapshot(saveAfter = false)
+                    runCatching {
+                        session.cancelGesture()
+                        refreshSnapshot(saveAfter = false)
+                    }.onFailure { CutlineLogger.logFfiError("EditorScreen", "cancelGesture", it) }
                 },
                 modifier = Modifier
                     .fillMaxWidth()
@@ -798,13 +861,17 @@ fun EditorScreen(
                 }
             },
             onSensitivityChange = { next ->
-                session.setBeatSensitivity(next)
-                refreshSnapshot(saveAfter = false)
+                runCatching {
+                    session.setBeatSensitivity(next)
+                    refreshSnapshot(saveAfter = false)
+                }.onFailure { showError(it) }
             },
             onSensitivityChangeFinished = { autosaveAsync() },
             onMinIntervalChange = { nextMs ->
-                session.setBeatMinInterval(nextMs)
-                refreshSnapshot(saveAfter = false)
+                runCatching {
+                    session.setBeatMinInterval(nextMs)
+                    refreshSnapshot(saveAfter = false)
+                }.onFailure { showError(it) }
             },
             onMinIntervalChangeFinished = { autosaveAsync() },
             onDismiss = {
@@ -891,9 +958,11 @@ fun EditorScreen(
             meta = snapshot.meta,
             initialConfig = snapshot.exportConfig,
             onApplyConfig = { newConfig ->
-                session.setExportConfig(newConfig)
-                refreshSnapshot(saveAfter = true)
-                showExportSheet = false
+                runCatching {
+                    session.setExportConfig(newConfig)
+                    refreshSnapshot(saveAfter = true)
+                    showExportSheet = false
+                }.onFailure { showError(it) }
             },
             onDismiss = { showExportSheet = false },
         )

@@ -3,8 +3,10 @@ package com.cutline.app.media
 import android.content.Context
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
+import com.cutline.app.logging.CutlineLogger
 import uniffi.cutline_ffi.FfiAudioAnalysis
 import uniffi.cutline_ffi.FfiBeatFocus
 import uniffi.cutline_ffi.FfiMediaKind
@@ -34,6 +36,7 @@ class MediaImporter(context: Context) {
         kind: FfiMediaKind,
         beatFocus: FfiBeatFocus = FfiBeatFocus.BASS,
     ): Result<ImportedMedia> {
+        CutlineLogger.i("MediaImporter", "Starting import kind=$kind uri=$uri")
         return runCatching {
             val mediaDir = File(appContext.filesDir, "projects/$projectId/media").apply {
                 if (!exists()) {
@@ -41,8 +44,9 @@ class MediaImporter(context: Context) {
                 }
             }
 
-            val displayName = resolveDisplayName(uri) ?: defaultName(kind)
-            val ext = resolveExtension(uri, displayName, kind)
+            val displayName = runCatching { resolveDisplayName(uri) }.getOrNull() ?: defaultName(kind)
+            val ext = runCatching { resolveExtension(uri, displayName, kind) }.getOrNull()
+                ?: if (kind == FfiMediaKind.VIDEO) "mp4" else "mp3"
             val safeBase = displayName
                 .substringBeforeLast('.')
                 .replace(Regex("[^a-zA-Z0-9._-]"), "_")
@@ -55,6 +59,11 @@ class MediaImporter(context: Context) {
                     input.copyTo(output)
                 }
             } ?: error("Не удалось прочитать выбранный файл")
+
+            if (!localFile.exists() || localFile.length() == 0L) {
+                localFile.delete()
+                error("Импортированный файл пуст")
+            }
 
             val metadata = extractMetadata(localFile.absolutePath, kind)
 
@@ -70,6 +79,7 @@ class MediaImporter(context: Context) {
                     analysis.durationMs > 0uL -> analysis.durationMs
                     else -> metadata.durationMs
                 }
+                CutlineLogger.i("MediaImporter", "Audio imported: $displayName (${durationMs}ms)")
                 ImportedMedia(
                     kind = kind,
                     displayName = displayName,
@@ -82,6 +92,10 @@ class MediaImporter(context: Context) {
                     audioAnalysis = analysis,
                 )
             } else {
+                CutlineLogger.i(
+                    "MediaImporter",
+                    "Video imported: $displayName (${metadata.width}x${metadata.height}, ${metadata.durationMs}ms)",
+                )
                 ImportedMedia(
                     kind = kind,
                     displayName = displayName,
@@ -94,6 +108,8 @@ class MediaImporter(context: Context) {
                     audioAnalysis = null,
                 )
             }
+        }.onFailure { err ->
+            CutlineLogger.e("MediaImporter", "Import failed for $uri", err)
         }
     }
 
@@ -104,6 +120,8 @@ class MediaImporter(context: Context) {
     ): Result<FfiAudioAnalysis> {
         return runCatching {
             analyzeAudioFile(sourcePath, focus, peaksPerSecond)
+        }.onFailure { err ->
+            CutlineLogger.logFfiError("MediaImporter", "reanalyzeAudio", err)
         }
     }
 
@@ -147,22 +165,25 @@ class MediaImporter(context: Context) {
             val captureFps = retriever
                 .extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)
                 ?.toFloatOrNull()
-            val frameCountFps = if (captureFps == null && durationMs > 0uL) {
+                ?.takeIf { it.isFinite() && it > 0f }
+            val frameCountFps = if (captureFps == null && durationMs > 0uL && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 retriever
                     .extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT)
                     ?.toFloatOrNull()
                     ?.let { frames -> frames / (durationMs.toFloat() / 1000f) }
+                    ?.takeIf { it.isFinite() && it > 0f }
             } else {
                 captureFps
             }
 
             ExtractedMetadata(
                 durationMs = durationMs,
-                width = w,
-                height = h,
+                width = w?.takeIf { it > 0u },
+                height = h?.takeIf { it > 0u },
                 fps = frameCountFps,
             )
-        } catch (_: Exception) {
+        } catch (t: Throwable) {
+            CutlineLogger.w("MediaImporter", "Metadata extraction failed for $path", t)
             ExtractedMetadata(1000uL, null, null, null)
         } finally {
             runCatching { retriever.release() }

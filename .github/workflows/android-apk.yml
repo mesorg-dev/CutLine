@@ -40,6 +40,9 @@ jobs:
       - name: Run Rust workspace tests
         run: cargo test --workspace
 
+      - name: Run Rust clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
       - name: Set up Android SDK & NDK
         run: |
           if [ -z "${ANDROID_HOME:-}" ] && [ -d "/usr/local/lib/android/sdk" ]; then
@@ -82,11 +85,19 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Build Debug APK
+      - name: Run Android JVM/Robolectric unit tests
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          ./gradlew testDebugUnitTest --no-daemon
+
+      - name: Run Android Lint
+        working-directory: android
+        run: ./gradlew lintDebug --no-daemon
+
+      - name: Build Debug APK
+        working-directory: android
+        run: ./gradlew assembleDebug --no-daemon
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4

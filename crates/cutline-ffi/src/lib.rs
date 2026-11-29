@@ -596,7 +596,13 @@ pub fn analyze_audio_file(
     focus: FfiBeatFocus,
     peaks_per_second: u32,
 ) -> Result<FfiAudioAnalysis, FfiError> {
-    let analysis = analyze_audio(Path::new(&path), focus.into(), peaks_per_second)?;
+    if path.trim().is_empty() {
+        return Err(FfiError::Validation {
+            reason: "Audio path must not be empty".to_string(),
+        });
+    }
+    let clamped_pps = peaks_per_second.clamp(1, 200);
+    let analysis = analyze_audio(Path::new(&path), focus.into(), clamped_pps)?;
     Ok(analysis.into())
 }
 
@@ -703,15 +709,30 @@ impl EditorSession {
         let mut guard = self.lock_inner();
         let snapshot = guard.project.clone();
         guard.history.push_snapshot(snapshot);
-        guard.project.beats.source_asset_id = source_asset_id;
-        guard.project.beats.estimated_bpm = estimated_bpm;
-        guard.project.beats.raw_beats = raw_beats.into_iter().map(Into::into).collect();
+        guard.project.beats.source_asset_id = source_asset_id.filter(|id| !id.trim().is_empty());
+        guard.project.beats.estimated_bpm = estimated_bpm.filter(|bpm| bpm.is_finite() && *bpm > 0.0);
+        guard.project.beats.raw_beats = raw_beats
+            .into_iter()
+            .map(|b| BeatMarker {
+                time_ms: b.time_ms,
+                strength: if b.strength.is_finite() {
+                    b.strength.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                },
+            })
+            .collect();
     }
 
     /// Updates sensitivity (`0.0..=1.0`) and returns newly filtered active beat markers.
     pub fn set_beat_sensitivity(&self, sensitivity: f32) -> Vec<FfiBeatMarker> {
         let mut guard = self.lock_inner();
-        guard.project.beats.sensitivity = sensitivity.clamp(0.0, 1.0);
+        let safe_sensitivity = if sensitivity.is_finite() {
+            sensitivity.clamp(0.0, 1.0)
+        } else {
+            guard.project.beats.sensitivity
+        };
+        guard.project.beats.sensitivity = safe_sensitivity;
         guard
             .project
             .beats
@@ -758,6 +779,11 @@ impl EditorSession {
                 reason: "Asset name and source path must not be empty".to_string(),
             });
         }
+        let sanitized_fps = fps.filter(|v| v.is_finite() && *v > 0.0);
+        let sanitized_peaks: Vec<f32> = waveform_peaks
+            .into_iter()
+            .map(|p| if p.is_finite() { p.clamp(0.0, 1.0) } else { 0.0 })
+            .collect();
         let mut guard = self.lock_inner();
         let snapshot = guard.project.clone();
         let id = core_add_media_asset(
@@ -768,8 +794,8 @@ impl EditorSession {
             duration_ms,
             width,
             height,
-            fps,
-            waveform_peaks,
+            sanitized_fps,
+            sanitized_peaks,
         );
         guard.history.push_snapshot(snapshot);
         Ok(id)
@@ -781,8 +807,17 @@ impl EditorSession {
         asset_id: String,
         waveform_peaks: Vec<f32>,
     ) -> Result<(), FfiError> {
+        if asset_id.trim().is_empty() {
+            return Err(FfiError::Validation {
+                reason: "Asset ID must not be empty".to_string(),
+            });
+        }
+        let sanitized_peaks: Vec<f32> = waveform_peaks
+            .into_iter()
+            .map(|p| if p.is_finite() { p.clamp(0.0, 1.0) } else { 0.0 })
+            .collect();
         let mut guard = self.lock_inner();
-        core_set_waveform(&mut guard.project, &asset_id, waveform_peaks)?;
+        core_set_waveform(&mut guard.project, &asset_id, sanitized_peaks)?;
         Ok(())
     }
 

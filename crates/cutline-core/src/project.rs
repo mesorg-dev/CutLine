@@ -23,7 +23,7 @@ fn validate_dimension(dimension: &'static str, value: u32) -> Result<(), CoreErr
             max: MAX_DIMENSION,
         });
     }
-    if value % 2 != 0 {
+    if !value.is_multiple_of(2) {
         return Err(CoreError::OddResolutionDimension { dimension, value });
     }
     Ok(())

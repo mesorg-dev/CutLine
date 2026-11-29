@@ -70,10 +70,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import com.cutline.app.logging.CutlineLogger
 import com.cutline.app.media.ThumbnailCache
+import com.cutline.app.ui.timeline.TimelineMath
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import uniffi.cutline_ffi.FfiClipSegment
@@ -106,6 +109,7 @@ fun SlicerSheet(
     }
 
     val player = remember(context) { ExoPlayer.Builder(context.applicationContext).build() }
+    var isPlayerReleased by remember(player) { mutableStateOf(false) }
     var isPlaying by remember { mutableStateOf(false) }
     var currentPosMs by remember { mutableLongStateOf(0L) }
     var inMs by remember(activeAsset?.id) { mutableLongStateOf(0L) }
@@ -131,23 +135,37 @@ fun SlicerSheet(
     }
 
     LaunchedEffect(playbackPath) {
-        if (playbackPath != null) {
-            player.setMediaItem(MediaItem.fromUri(Uri.fromFile(File(playbackPath))))
-            player.prepare()
-            player.playWhenReady = false
-            isPlaying = false
-            currentPosMs = 0L
+        if (isPlayerReleased) return@LaunchedEffect
+        if (playbackPath != null && File(playbackPath).exists()) {
+            runCatching {
+                player.setMediaItem(MediaItem.fromUri(Uri.fromFile(File(playbackPath))))
+                player.prepare()
+                player.playWhenReady = false
+                isPlaying = false
+                currentPosMs = 0L
+                errorMessage = null
+            }.onFailure { err ->
+                CutlineLogger.e("SlicerSheet", "Failed to load media $playbackPath", err)
+                errorMessage = "Не удалось загрузить видео для предпросмотра"
+            }
         } else {
-            player.clearMediaItems()
+            runCatching {
+                player.clearMediaItems()
+            }
             isPlaying = false
             currentPosMs = 0L
+            if (playbackPath != null) {
+                errorMessage = "Файл видео не найден на устройстве"
+            }
         }
     }
 
     LaunchedEffect(player) {
-        while (isActive) {
-            isPlaying = player.isPlaying
-            currentPosMs = player.currentPosition.coerceAtLeast(0L)
+        while (isActive && !isPlayerReleased) {
+            runCatching {
+                isPlaying = player.isPlaying
+                currentPosMs = player.currentPosition.coerceAtLeast(0L)
+            }
             delay(50)
         }
     }
@@ -155,17 +173,26 @@ fun SlicerSheet(
     DisposableEffect(player) {
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
-                if (playbackState == Player.STATE_ENDED) {
+                if (!isPlayerReleased && playbackState == Player.STATE_ENDED) {
                     player.playWhenReady = false
                     isPlaying = false
                 }
             }
+
+            override fun onPlayerError(error: PlaybackException) {
+                CutlineLogger.e("SlicerSheet", "ExoPlayer error in SlicerSheet", error)
+                isPlaying = false
+                errorMessage = "Ошибка воспроизведения: ${error.errorCodeName}"
+            }
         }
         player.addListener(listener)
         onDispose {
-            player.removeListener(listener)
-            player.setVideoSurface(null)
-            player.release()
+            isPlayerReleased = true
+            runCatching {
+                player.removeListener(listener)
+                player.setVideoSurface(null)
+                player.release()
+            }
         }
     }
 
@@ -239,9 +266,11 @@ fun SlicerSheet(
                 }
             } else {
                 val durationMs = activeAsset.durationMs.toLong().coerceAtLeast(100L)
-                val fps = activeAsset.fps ?: 30f
-                val aspectRatio = ((activeAsset.width?.toFloat() ?: 16f) /
-                    (activeAsset.height?.toFloat() ?: 9f).coerceAtLeast(1f)).coerceIn(0.4f, 2.5f)
+                val rawFps = activeAsset.fps ?: 30f
+                val fps = if (rawFps.isFinite() && rawFps >= 1f) rawFps else 30f
+                val rawW = activeAsset.width?.toFloat()?.takeIf { it.isFinite() && it > 0f } ?: 16f
+                val rawH = activeAsset.height?.toFloat()?.takeIf { it.isFinite() && it > 0f } ?: 9f
+                val aspectRatio = (rawW / rawH).coerceIn(0.4f, 2.5f)
 
                 Box(
                     contentAlignment = Alignment.Center,
@@ -266,9 +295,15 @@ fun SlicerSheet(
                                             w: Int,
                                             h: Int,
                                         ) {
-                                            val created = Surface(st)
-                                            surface = created
-                                            player.setVideoSurface(created)
+                                            if (isPlayerReleased) return
+                                            runCatching {
+                                                surface?.release()
+                                                val created = Surface(st)
+                                                surface = created
+                                                player.setVideoSurface(created)
+                                            }.onFailure { err ->
+                                                CutlineLogger.e("SlicerSheet", "Surface attach failed", err)
+                                            }
                                         }
 
                                         override fun onSurfaceTextureSizeChanged(
@@ -278,8 +313,12 @@ fun SlicerSheet(
                                         ) = Unit
 
                                         override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                                            player.setVideoSurface(null)
-                                            surface?.release()
+                                            runCatching {
+                                                if (!isPlayerReleased) {
+                                                    player.setVideoSurface(null)
+                                                }
+                                                surface?.release()
+                                            }
                                             surface = null
                                             return true
                                         }
@@ -319,9 +358,14 @@ fun SlicerSheet(
                         ) {
                             OutlinedButton(
                                 onClick = {
+                                    if (isPlayerReleased) return@OutlinedButton
                                     player.pause()
-                                    val step = (1000f / fps.coerceAtLeast(1f)).toLong().coerceAtLeast(16L)
-                                    val target = (currentPosMs - step).coerceAtLeast(0L)
+                                    val target = TimelineMath.stepFrameTimeMs(
+                                        currentMs = currentPosMs,
+                                        deltaFrames = -1,
+                                        fps = fps.toDouble(),
+                                        maxDurationMs = durationMs,
+                                    )
                                     currentPosMs = target
                                     player.seekTo(target)
                                 },
@@ -332,6 +376,7 @@ fun SlicerSheet(
                             }
                             Button(
                                 onClick = {
+                                    if (isPlayerReleased) return@Button
                                     if (player.isPlaying) {
                                         player.pause()
                                     } else {
@@ -351,9 +396,14 @@ fun SlicerSheet(
                             }
                             OutlinedButton(
                                 onClick = {
+                                    if (isPlayerReleased) return@OutlinedButton
                                     player.pause()
-                                    val step = (1000f / fps.coerceAtLeast(1f)).toLong().coerceAtLeast(16L)
-                                    val target = (currentPosMs + step).coerceAtMost(durationMs)
+                                    val target = TimelineMath.stepFrameTimeMs(
+                                        currentMs = currentPosMs,
+                                        deltaFrames = 1,
+                                        fps = fps.toDouble(),
+                                        maxDurationMs = durationMs,
+                                    )
                                     currentPosMs = target
                                     player.seekTo(target)
                                 },
@@ -585,9 +635,10 @@ private fun SegmentCard(
 
 private fun formatSliceTimecode(ms: Long, fps: Float): String {
     val safeMs = ms.coerceAtLeast(0L)
+    val safeFps = if (fps.isFinite() && fps >= 1f) fps else 30f
     val totalSec = safeMs / 1000L
     val mins = totalSec / 60L
     val secs = totalSec % 60L
-    val frame = ((safeMs % 1000L) * fps.coerceAtLeast(1f) / 1000f).toInt()
+    val frame = ((safeMs % 1000L) * safeFps / 1000f).toInt()
     return String.format(Locale.US, "%02d:%02d.%02d", mins, secs, frame)
 }

@@ -4,10 +4,12 @@ import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.os.Build
 import android.util.LruCache
+import com.cutline.app.logging.CutlineLogger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import java.io.File
 
 class ThumbnailCache {
 
@@ -43,13 +45,14 @@ class ThumbnailCache {
 
         withContext(Dispatchers.IO) {
             decodeSemaphore.withPermit {
+                if (!File(sourcePath).exists()) return@withPermit
                 val retriever = MediaMetadataRetriever()
                 try {
                     retriever.setDataSource(sourcePath)
                     for (ts in missing) {
                         val key = cacheKey(assetId, ts)
                         if (cache.get(key) != null) continue
-                        val timeUs = ts * 1000L
+                        val timeUs = ts.coerceAtLeast(0L) * 1000L
                         val rawBitmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                             retriever.getScaledFrameAtTime(
                                 timeUs,
@@ -63,12 +66,12 @@ class ThumbnailCache {
                                 MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
                             )?.let { scaleDown(it, THUMB_MAX_DIM) }
                         }
-                        if (rawBitmap != null) {
+                        if (rawBitmap != null && rawBitmap.width > 0 && rawBitmap.height > 0) {
                             cache.put(key, rawBitmap)
                         }
                     }
-                } catch (_: Exception) {
-                    // Best-effort thumbnail decode; timeline still renders clip bounds cleanly.
+                } catch (t: Throwable) {
+                    CutlineLogger.w("ThumbnailCache", "Thumbnail decode failed for $sourcePath", t)
                 } finally {
                     runCatching { retriever.release() }
                 }

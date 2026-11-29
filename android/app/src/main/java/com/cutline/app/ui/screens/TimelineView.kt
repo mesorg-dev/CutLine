@@ -76,6 +76,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.cutline.app.media.ThumbnailCache
+import com.cutline.app.ui.timeline.TimelineMath
 import kotlinx.coroutines.withTimeoutOrNull
 import uniffi.cutline_ffi.FfiBeatMarker
 import uniffi.cutline_ffi.FfiEditFeedback
@@ -194,7 +195,12 @@ fun TimelineView(
     fun currentSnapThresholdMs(): ULong {
         if (!currentSnapEnabled) return 0uL
         val px12dp = with(density) { 12.dp.toPx() }
-        return (px12dp / currentPxPerMs).roundToLong().coerceIn(15L, 250L).toULong()
+        val safePxPerMs = if (currentPxPerMs.isFinite() && currentPxPerMs > 0.0001f) {
+            currentPxPerMs
+        } else {
+            initialPxPerMs
+        }
+        return (px12dp / safePxPerMs).roundToLong().coerceIn(15L, 250L).toULong()
     }
 
     fun triggerSnapHaptic(feedback: FfiEditFeedback?, previousSnapMs: Long?): Long? {
@@ -237,7 +243,7 @@ fun TimelineView(
             val handleVisiblePx = with(density) { TRIM_HANDLE_VISIBLE_WIDTH.toPx() }
             val verticalScroll = rememberScrollState()
 
-            fun timeToX(ms: Long): Float = viewportCenterPx + (ms - playheadMs) * pxPerMs
+            fun timeToX(ms: Long): Float = TimelineMath.timeToX(ms, playheadMs, pxPerMs, viewportCenterPx)
 
             Column(modifier = Modifier.fillMaxSize()) {
                 // Top row: Corner FPS cell + Time Ruler & Beat Markers + Work Area
@@ -426,7 +432,7 @@ fun TimelineView(
                                             if (pressedCount >= 2) {
                                                 wasMultiTouch = true
                                                 val zoom = event.calculateZoom()
-                                                if (abs(zoom - 1f) > 0.002f) {
+                                                if (zoom.isFinite() && zoom > 0f && abs(zoom - 1f) > 0.002f) {
                                                     pxPerMs = (currentPxPerMs * zoom).coerceIn(
                                                         minPxPerMs,
                                                         maxPxPerMs,
@@ -513,11 +519,16 @@ fun TimelineView(
                                             val rawLeftPx = timeToX(clipStartMs)
                                             val rawRightPx = timeToX(clipEndMs)
                                             val rawWidthPx = (rawRightPx - rawLeftPx).coerceAtLeast(2f)
+                                            val clampedBounds = TimelineMath.clampVisibleClipBounds(
+                                                rawLeftPx = rawLeftPx,
+                                                rawRightPx = rawRightPx,
+                                                viewportWidthPx = viewportWidthPx,
+                                                hitSlopPx = handleTouchPx,
+                                            )
 
-                                            if (rawRightPx >= -handleTouchPx && rawLeftPx <= viewportWidthPx + handleTouchPx) {
-                                                val visLeftPx = rawLeftPx.coerceIn(0f, viewportWidthPx)
-                                                val visRightPx = rawRightPx.coerceIn(0f, viewportWidthPx)
-                                                val visWidthPx = (visRightPx - visLeftPx).coerceAtLeast(0f)
+                                            if (clampedBounds.isVisible) {
+                                                val visLeftPx = clampedBounds.visLeftPx
+                                                val visWidthPx = clampedBounds.visWidthPx
 
                                                 val clipRef by rememberUpdatedState(clip)
                                                 val trackIndexRef by rememberUpdatedState(trackIndex)
@@ -1115,18 +1126,21 @@ private fun LockedWaveformCanvas(
 
         for (barIdx in firstBarIdx..lastBarIdx) {
             val x = (rawLeftPx - visLeftPx) + barIdx * stepPx
-            if (x < 0f || x > size.width) continue
+            if (!x.isFinite() || x < 0f || x > size.width) continue
             val clipFrac = ((barIdx * stepPx) / rawWidthPx).coerceIn(0f, 1f)
             val assetFrac = srcStartFrac + (srcEndFrac - srcStartFrac) * clipFrac
             val peakIdx = (assetFrac * peaks.size).toInt().coerceIn(0, peaks.lastIndex)
-            val amp = peaks[peakIdx].coerceIn(0.05f, 1f)
+            val rawPeak = peaks[peakIdx]
+            val amp = if (rawPeak.isFinite()) rawPeak.coerceIn(0.05f, 1f) else 0.05f
             val halfH = amp * midY * 0.88f
-            drawLine(
-                color = waveColor,
-                start = Offset(x, midY - halfH),
-                end = Offset(x, midY + halfH),
-                strokeWidth = strokeW,
-            )
+            if (halfH.isFinite() && halfH >= 0f) {
+                drawLine(
+                    color = waveColor,
+                    start = Offset(x, midY - halfH),
+                    end = Offset(x, midY + halfH),
+                    strokeWidth = strokeW,
+                )
+            }
         }
     }
 }
@@ -1222,9 +1236,12 @@ private fun RulerCanvas(
     val labelStyle = TextStyle(fontSize = 10.sp, color = labelColor)
 
     Canvas(modifier = Modifier.fillMaxSize()) {
+        if (!pxPerMs.isFinite() || pxPerMs <= 0f || size.width <= 0f) return@Canvas
         workArea?.let { area ->
-            val leftX = (centerX + (area.startMs.toLong() - playheadMs) * pxPerMs).coerceIn(0f, size.width)
-            val rightX = (centerX + (area.endMs.toLong() - playheadMs) * pxPerMs).coerceIn(0f, size.width)
+            val leftX = TimelineMath.timeToX(area.startMs.toLong(), playheadMs, pxPerMs, centerX)
+                .coerceIn(0f, size.width)
+            val rightX = TimelineMath.timeToX(area.endMs.toLong(), playheadMs, pxPerMs, centerX)
+                .coerceIn(0f, size.width)
             if (rightX > leftX) {
                 drawRect(
                     color = workAreaColor,
@@ -1241,7 +1258,7 @@ private fun RulerCanvas(
         }
 
         val visibleStartMs = ((playheadMs - (centerX / pxPerMs)).toLong()).coerceAtLeast(0L)
-        val visibleEndMs = (playheadMs + ((size.width - centerX) / pxPerMs)).toLong().coerceAtLeast(0L)
+        val visibleEndMs = (playheadMs + ((size.width - centerX) / pxPerMs)).toLong().coerceAtLeast(visibleStartMs)
 
         val (minorStep, majorStep) = when {
             pxPerMs >= 0.25f -> 100L to 500L
@@ -1253,7 +1270,9 @@ private fun RulerCanvas(
 
         val firstTick = (visibleStartMs / minorStep) * minorStep
         var t = firstTick
-        while (t <= visibleEndMs + minorStep) {
+        var guardIterations = 0
+        while (t <= visibleEndMs + minorStep && guardIterations < 500) {
+            guardIterations += 1
             val x = centerX + (t - playheadMs) * pxPerMs
             if (x in -20f..(size.width + 20f)) {
                 val isMajor = t % majorStep == 0L
@@ -1313,8 +1332,9 @@ private fun TimelineGuidesCanvas(
     val beatGuideColor = MaterialTheme.colorScheme.primary
 
     Canvas(modifier = modifier) {
+        if (!pxPerMs.isFinite() || pxPerMs <= 0f || size.width <= 0f) return@Canvas
         val visibleStartMs = ((playheadMs - (centerX / pxPerMs)).toLong()).coerceAtLeast(0L)
-        val visibleEndMs = (playheadMs + ((size.width - centerX) / pxPerMs)).toLong().coerceAtLeast(0L)
+        val visibleEndMs = (playheadMs + ((size.width - centerX) / pxPerMs)).toLong().coerceAtLeast(visibleStartMs)
 
         beats.forEach { beat ->
             val beatMs = beat.timeMs.toLong()
