@@ -1,0 +1,24 @@
+id = "glow-bloom"
+name = "Мягкое свечение (Glow)"
+kind = "effect"
+version = "1.0.0"
+category = "Свет"
+description = "Мягкий однопроходный bloom светлых участков кадра."
+shader_glsl = "shader.glsl"
+shader_wgsl = "shader.wgsl"
+
+[[params]]
+key = "threshold"
+label = "Порог яркости"
+default = 0.65
+min = 0.2
+max = 0.95
+step = 0.05
+
+[[params]]
+key = "intensity"
+label = "Сила свечения"
+default = 0.5
+min = 0.0
+max = 1.5
+step = 0.05

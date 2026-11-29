@@ -1,0 +1,24 @@
+id = "chromatic-lite"
+name = "Хроматическая аберрация"
+kind = "effect"
+version = "1.0.0"
+category = "Стилизация"
+description = "Лёгкое расщепление RGB-каналов по заданному углу для динамичных эдитов."
+shader_glsl = "shader.glsl"
+shader_wgsl = "shader.wgsl"
+
+[[params]]
+key = "amount"
+label = "Сдвиг"
+default = 0.008
+min = 0.0
+max = 0.03
+step = 0.002
+
+[[params]]
+key = "angle"
+label = "Угол (град)"
+default = 0.0
+min = 0.0
+max = 360.0
+step = 15.0

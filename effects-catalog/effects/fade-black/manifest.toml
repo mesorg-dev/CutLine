@@ -1,0 +1,16 @@
+id = "fade-black"
+name = "Затемнение"
+kind = "transition"
+version = "1.0.0"
+category = "Базовые"
+description = "Классический переход через чёрный экран с настраиваемой жёсткостью кривой."
+shader_glsl = "shader.glsl"
+shader_wgsl = "shader.wgsl"
+
+[[params]]
+key = "hardness"
+label = "Жёсткость"
+default = 1.2
+min = 0.5
+max = 3.0
+step = 0.1

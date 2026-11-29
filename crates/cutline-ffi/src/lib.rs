@@ -1,22 +1,29 @@
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use cutline_audio::{analyze_audio, AudioAnalysis, AudioError, BeatFocus, BeatMarker};
 use cutline_core::{
-    add_clip_to_track, add_media_asset as core_add_media_asset, add_segment as core_add_segment,
+    add_clip_effect as core_add_clip_effect, add_clip_to_track,
+    add_media_asset as core_add_media_asset, add_segment as core_add_segment,
     add_segment_to_timeline as core_add_segment_to_timeline, add_track as core_add_track,
+    clear_clip_transition_in as core_clear_clip_transition_in,
     clear_work_area as core_clear_work_area, core_version as core_crate_version, create_project,
     delete_clip as core_delete_clip, delete_segment as core_delete_segment,
     delete_track as core_delete_track, deserialize_project, duplicate_clip as core_duplicate_clip,
-    move_clip as core_move_clip, recommended_bitrate_kbps, serialize_project,
+    move_clip as core_move_clip, parse_catalog_index, parse_effect_manifest,
+    recommended_bitrate_kbps, remove_clip_effect as core_remove_clip_effect, serialize_project,
     set_asset_proxy_path as core_set_asset_proxy_path,
-    set_asset_waveform_peaks as core_set_waveform, set_clip_speed as core_set_clip_speed,
-    set_work_area as core_set_work_area, split_clip as core_split_clip,
+    set_asset_waveform_peaks as core_set_waveform,
+    set_clip_effect_param as core_set_clip_effect_param, set_clip_speed as core_set_clip_speed,
+    set_clip_transition_in as core_set_clip_transition_in, set_work_area as core_set_work_area,
+    split_clip as core_split_clip, toggle_clip_effect as core_toggle_clip_effect,
     toggle_track_mute as core_toggle_track_mute, total_timeline_duration_ms,
     trim_clip as core_trim_clip, update_proxy_config as core_update_proxy_config, BitrateMode,
-    ClipSegment, CoreError, EditFeedback, ExportConfig, ExportFormat, MediaAsset, MediaKind,
-    Project, ProjectHistory, ProxyConfig, ProxyQuality, ProxyResolution, Resolution,
-    ResolutionPresetSpec, TimelineClip, Track, TrackKind, TrimEdge, VideoCodec, WorkArea,
+    CatalogEntry, CatalogIndex, ClipSegment, CoreError, EditFeedback, EffectInstance, EffectKind,
+    EffectManifest, EffectParamSpec, ExportConfig, ExportFormat, MediaAsset, MediaKind, Project,
+    ProjectHistory, ProxyConfig, ProxyQuality, ProxyResolution, Resolution, ResolutionPresetSpec,
+    TimelineClip, Track, TrackKind, TransitionRef, TrimEdge, VideoCodec, WorkArea,
 };
 
 uniffi::setup_scaffolding!();
@@ -423,6 +430,159 @@ impl From<&MediaAsset> for FfiMediaAsset {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiEffectKind {
+    Effect,
+    Transition,
+}
+
+impl From<EffectKind> for FfiEffectKind {
+    fn from(value: EffectKind) -> Self {
+        match value {
+            EffectKind::Effect => Self::Effect,
+            EffectKind::Transition => Self::Transition,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiEffectParamSpec {
+    pub key: String,
+    pub label: String,
+    pub default_value: f32,
+    pub min_value: f32,
+    pub max_value: f32,
+    pub step: f32,
+}
+
+impl From<EffectParamSpec> for FfiEffectParamSpec {
+    fn from(value: EffectParamSpec) -> Self {
+        Self {
+            key: value.key,
+            label: value.label,
+            default_value: value.default,
+            min_value: value.min,
+            max_value: value.max,
+            step: value.step,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiEffectManifest {
+    pub id: String,
+    pub name: String,
+    pub kind: FfiEffectKind,
+    pub version: String,
+    pub category: String,
+    pub description: String,
+    pub shader_glsl: String,
+    pub shader_wgsl: String,
+    pub params: Vec<FfiEffectParamSpec>,
+}
+
+impl From<EffectManifest> for FfiEffectManifest {
+    fn from(value: EffectManifest) -> Self {
+        Self {
+            id: value.id,
+            name: value.name,
+            kind: value.kind.into(),
+            version: value.version,
+            category: value.category,
+            description: value.description,
+            shader_glsl: value.shader_glsl,
+            shader_wgsl: value.shader_wgsl,
+            params: value.params.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiCatalogEntry {
+    pub id: String,
+    pub name: String,
+    pub kind: FfiEffectKind,
+    pub description: String,
+    pub version: String,
+    pub size_bytes: u64,
+    pub files: Vec<String>,
+    pub category: String,
+}
+
+impl From<CatalogEntry> for FfiCatalogEntry {
+    fn from(value: CatalogEntry) -> Self {
+        Self {
+            id: value.id,
+            name: value.name,
+            kind: value.kind.into(),
+            description: value.description,
+            version: value.version,
+            size_bytes: value.size_bytes,
+            files: value.files,
+            category: value.category,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiCatalogIndex {
+    pub schema_version: u32,
+    pub packages: Vec<FfiCatalogEntry>,
+}
+
+impl From<CatalogIndex> for FfiCatalogIndex {
+    fn from(value: CatalogIndex) -> Self {
+        Self {
+            schema_version: value.schema_version,
+            packages: value.packages.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiEffectInstance {
+    pub id: String,
+    pub effect_id: String,
+    pub enabled: bool,
+    pub params: HashMap<String, f32>,
+}
+
+impl From<&EffectInstance> for FfiEffectInstance {
+    fn from(value: &EffectInstance) -> Self {
+        Self {
+            id: value.id.clone(),
+            effect_id: value.effect_id.clone(),
+            enabled: value.enabled,
+            params: value
+                .params
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiTransitionRef {
+    pub transition_id: String,
+    pub duration_ms: u64,
+    pub params: HashMap<String, f32>,
+}
+
+impl From<&TransitionRef> for FfiTransitionRef {
+    fn from(value: &TransitionRef) -> Self {
+        Self {
+            transition_id: value.transition_id.clone(),
+            duration_ms: value.duration_ms,
+            params: value
+                .params
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct FfiTimelineClip {
     pub id: String,
@@ -432,6 +592,8 @@ pub struct FfiTimelineClip {
     pub source_in_ms: u64,
     pub source_out_ms: u64,
     pub speed: f32,
+    pub transition_in: Option<FfiTransitionRef>,
+    pub effects: Vec<FfiEffectInstance>,
 }
 
 impl From<&TimelineClip> for FfiTimelineClip {
@@ -444,6 +606,8 @@ impl From<&TimelineClip> for FfiTimelineClip {
             source_in_ms: clip.source_in_ms,
             source_out_ms: clip.source_out_ms,
             speed: clip.speed,
+            transition_in: clip.transition_in.as_ref().map(Into::into),
+            effects: clip.effects.iter().map(Into::into).collect(),
         }
     }
 }
@@ -587,6 +751,20 @@ pub fn calc_recommended_bitrate(
     codec: FfiVideoCodec,
 ) -> u32 {
     recommended_bitrate_kbps(Resolution::new(width, height), fps, codec.into())
+}
+
+/// Parses and validates an effect or transition `manifest.toml` string.
+#[uniffi::export]
+pub fn parse_effect_manifest_toml(toml_str: String) -> Result<FfiEffectManifest, FfiError> {
+    let manifest = parse_effect_manifest(&toml_str)?;
+    Ok(manifest.into())
+}
+
+/// Parses and validates a catalog `index.json` string.
+#[uniffi::export]
+pub fn parse_catalog_index_json(json_str: String) -> Result<FfiCatalogIndex, FfiError> {
+    let index = parse_catalog_index(&json_str)?;
+    Ok(index.into())
 }
 
 /// Decodes an audio file, extracts waveform peaks, and detects raw beat candidates.
@@ -1050,6 +1228,108 @@ impl EditorSession {
         Ok(())
     }
 
+    /// Attaches an effect instance to a clip and returns its instance ID.
+    pub fn add_clip_effect(
+        &self,
+        clip_id: String,
+        effect_id: String,
+        default_params: HashMap<String, f32>,
+    ) -> Result<String, FfiError> {
+        let mut guard = self.lock_inner();
+        let snapshot = guard.project.clone();
+        let params: BTreeMap<String, f32> = default_params.into_iter().collect();
+        let instance_id = core_add_clip_effect(&mut guard.project, &clip_id, &effect_id, params)?;
+        guard.history.push_snapshot(snapshot);
+        guard.timeline_revision = guard.timeline_revision.saturating_add(1);
+        Ok(instance_id)
+    }
+
+    /// Removes an effect instance from a clip.
+    pub fn remove_clip_effect(
+        &self,
+        clip_id: String,
+        instance_id: String,
+    ) -> Result<(), FfiError> {
+        let mut guard = self.lock_inner();
+        let snapshot = guard.project.clone();
+        core_remove_clip_effect(&mut guard.project, &clip_id, &instance_id)?;
+        guard.history.push_snapshot(snapshot);
+        guard.timeline_revision = guard.timeline_revision.saturating_add(1);
+        Ok(())
+    }
+
+    /// Toggles an effect instance on a clip and returns its new `enabled` state.
+    pub fn toggle_clip_effect(
+        &self,
+        clip_id: String,
+        instance_id: String,
+    ) -> Result<bool, FfiError> {
+        let mut guard = self.lock_inner();
+        let snapshot = guard.project.clone();
+        let enabled = core_toggle_clip_effect(&mut guard.project, &clip_id, &instance_id)?;
+        guard.history.push_snapshot(snapshot);
+        guard.timeline_revision = guard.timeline_revision.saturating_add(1);
+        Ok(enabled)
+    }
+
+    /// Updates a parameter on an effect instance with optional Undo history recording.
+    pub fn set_clip_effect_param(
+        &self,
+        clip_id: String,
+        instance_id: String,
+        key: String,
+        value: f32,
+        record_history: bool,
+    ) -> Result<(), FfiError> {
+        let mut guard = self.lock_inner();
+        let snapshot = if record_history {
+            Some(guard.project.clone())
+        } else {
+            None
+        };
+        core_set_clip_effect_param(&mut guard.project, &clip_id, &instance_id, &key, value)?;
+        if let Some(before) = snapshot {
+            guard.history.push_snapshot(before);
+        } else {
+            guard.history.ensure_gesture_committed();
+        }
+        guard.timeline_revision = guard.timeline_revision.saturating_add(1);
+        Ok(())
+    }
+
+    /// Assigns or updates an incoming transition on `clip_id` (duration clamped to `[50ms .. clip/2]`).
+    pub fn set_clip_transition_in(
+        &self,
+        clip_id: String,
+        transition_id: String,
+        duration_ms: u64,
+        params: HashMap<String, f32>,
+    ) -> Result<(), FfiError> {
+        let mut guard = self.lock_inner();
+        let snapshot = guard.project.clone();
+        let btree: BTreeMap<String, f32> = params.into_iter().collect();
+        core_set_clip_transition_in(
+            &mut guard.project,
+            &clip_id,
+            &transition_id,
+            duration_ms,
+            btree,
+        )?;
+        guard.history.push_snapshot(snapshot);
+        guard.timeline_revision = guard.timeline_revision.saturating_add(1);
+        Ok(())
+    }
+
+    /// Clears the incoming transition from `clip_id`.
+    pub fn clear_clip_transition_in(&self, clip_id: String) -> Result<(), FfiError> {
+        let mut guard = self.lock_inner();
+        let snapshot = guard.project.clone();
+        core_clear_clip_transition_in(&mut guard.project, &clip_id)?;
+        guard.history.push_snapshot(snapshot);
+        guard.timeline_revision = guard.timeline_revision.saturating_add(1);
+        Ok(())
+    }
+
     /// Undoes the last timeline mutation.
     pub fn undo(&self) -> bool {
         let mut guard = self.lock_inner();
@@ -1221,5 +1501,53 @@ mod tests {
         let h264 = calc_recommended_bitrate(meta.width, meta.height, meta.fps, FfiVideoCodec::H264);
         let h265 = calc_recommended_bitrate(meta.width, meta.height, meta.fps, FfiVideoCodec::H265);
         assert!(h264 > h265);
+
+        // Effects & transitions FFI roundtrip
+        let first_clip_id = session.get_snapshot().tracks[0].clips[0].id.clone();
+        let mut defaults = HashMap::new();
+        defaults.insert("exposure".to_string(), 0.0);
+        let fx_id = session
+            .add_clip_effect(first_clip_id.clone(), "color-basic".to_string(), defaults)
+            .unwrap();
+        assert!(!session
+            .toggle_clip_effect(first_clip_id.clone(), fx_id.clone())
+            .unwrap());
+        session
+            .set_clip_effect_param(
+                first_clip_id.clone(),
+                fx_id.clone(),
+                "exposure".to_string(),
+                0.75,
+                true,
+            )
+            .unwrap();
+        session
+            .set_clip_transition_in(
+                first_clip_id.clone(),
+                "flash-white".to_string(),
+                300,
+                HashMap::new(),
+            )
+            .unwrap();
+        let snap_fx = session.get_snapshot();
+        assert_eq!(snap_fx.tracks[0].clips[0].effects.len(), 1);
+        assert_eq!(
+            snap_fx.tracks[0].clips[0]
+                .transition_in
+                .as_ref()
+                .unwrap()
+                .transition_id,
+            "flash-white"
+        );
+        session.clear_clip_transition_in(first_clip_id.clone()).unwrap();
+        session.remove_clip_effect(first_clip_id, fx_id).unwrap();
+
+        let catalog_json = include_str!("../../../effects-catalog/index.json");
+        let parsed_index = parse_catalog_index_json(catalog_json.to_string()).unwrap();
+        assert_eq!(parsed_index.packages.len(), 10);
+        let manifest_toml =
+            include_str!("../../../effects-catalog/effects/color-basic/manifest.toml");
+        let parsed_manifest = parse_effect_manifest_toml(manifest_toml.to_string()).unwrap();
+        assert_eq!(parsed_manifest.id, "color-basic");
     }
 }

@@ -1,0 +1,16 @@
+id = "slide-push"
+name = "Сдвиг"
+kind = "transition"
+version = "1.0.0"
+category = "Движение"
+description = "Скоростной сдвиг кадра: 0=влево, 1=вправо, 2=вверх, 3=вниз."
+shader_glsl = "shader.glsl"
+shader_wgsl = "shader.wgsl"
+
+[[params]]
+key = "direction"
+label = "Направление (0-3)"
+default = 0.0
+min = 0.0
+max = 3.0
+step = 1.0

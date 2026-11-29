@@ -1,0 +1,145 @@
+{
+  "schema_version": 1,
+  "packages": [
+    {
+      "id": "color-basic",
+      "name": "Базовая ЦК",
+      "kind": "effect",
+      "description": "Экспозиция, контраст, насыщенность и цветовая температура в реальном времени.",
+      "version": "1.0.0",
+      "size_bytes": 2670,
+      "files": [
+        "effects/color-basic/manifest.toml",
+        "effects/color-basic/shader.glsl",
+        "effects/color-basic/shader.wgsl"
+      ],
+      "category": "Цветокоррекция"
+    },
+    {
+      "id": "vignette",
+      "name": "Виньетка",
+      "kind": "effect",
+      "description": "Плавное затемнение краёв кадра для акцента на центре композиции.",
+      "version": "1.0.0",
+      "size_bytes": 2261,
+      "files": [
+        "effects/vignette/manifest.toml",
+        "effects/vignette/shader.glsl",
+        "effects/vignette/shader.wgsl"
+      ],
+      "category": "Оптика"
+    },
+    {
+      "id": "chromatic-lite",
+      "name": "Хроматическая аберрация",
+      "kind": "effect",
+      "description": "Лёгкое расщепление RGB-каналов по заданному углу для динамичных эдитов.",
+      "version": "1.0.0",
+      "size_bytes": 2387,
+      "files": [
+        "effects/chromatic-lite/manifest.toml",
+        "effects/chromatic-lite/shader.glsl",
+        "effects/chromatic-lite/shader.wgsl"
+      ],
+      "category": "Стилизация"
+    },
+    {
+      "id": "film-bw",
+      "name": "Ч/Б и контраст",
+      "kind": "effect",
+      "description": "Монохромный плёночный профиль с регулировкой контраста и зерна.",
+      "version": "1.0.0",
+      "size_bytes": 2790,
+      "files": [
+        "effects/film-bw/manifest.toml",
+        "effects/film-bw/shader.glsl",
+        "effects/film-bw/shader.wgsl"
+      ],
+      "category": "Плёнка"
+    },
+    {
+      "id": "glow-bloom",
+      "name": "Мягкое свечение (Glow)",
+      "kind": "effect",
+      "description": "Мягкий однопроходный bloom светлых участков кадра.",
+      "version": "1.0.0",
+      "size_bytes": 3670,
+      "files": [
+        "effects/glow-bloom/manifest.toml",
+        "effects/glow-bloom/shader.glsl",
+        "effects/glow-bloom/shader.wgsl"
+      ],
+      "category": "Свет"
+    },
+    {
+      "id": "flash-white",
+      "name": "Белая вспышка",
+      "kind": "transition",
+      "description": "Мощная белая вспышка на стыке клипов, идеальна для эдитов под биты.",
+      "version": "1.0.0",
+      "size_bytes": 2133,
+      "files": [
+        "effects/flash-white/manifest.toml",
+        "effects/flash-white/shader.glsl",
+        "effects/flash-white/shader.wgsl"
+      ],
+      "category": "Биты / Динамика"
+    },
+    {
+      "id": "zoom-punch",
+      "name": "Зум-удар",
+      "kind": "transition",
+      "description": "Энергичный импульсный зум с лёгким радиальным смещением на стыке.",
+      "version": "1.0.0",
+      "size_bytes": 2657,
+      "files": [
+        "effects/zoom-punch/manifest.toml",
+        "effects/zoom-punch/shader.glsl",
+        "effects/zoom-punch/shader.wgsl"
+      ],
+      "category": "Биты / Динамика"
+    },
+    {
+      "id": "fade-black",
+      "name": "Затемнение",
+      "kind": "transition",
+      "description": "Классический переход через чёрный экран с настраиваемой жёсткостью кривой.",
+      "version": "1.0.0",
+      "size_bytes": 1740,
+      "files": [
+        "effects/fade-black/manifest.toml",
+        "effects/fade-black/shader.glsl",
+        "effects/fade-black/shader.wgsl"
+      ],
+      "category": "Базовые"
+    },
+    {
+      "id": "slide-push",
+      "name": "Сдвиг",
+      "kind": "transition",
+      "description": "Скоростной сдвиг кадра: 0=влево, 1=вправо, 2=вверх, 3=вниз.",
+      "version": "1.0.0",
+      "size_bytes": 2683,
+      "files": [
+        "effects/slide-push/manifest.toml",
+        "effects/slide-push/shader.glsl",
+        "effects/slide-push/shader.wgsl"
+      ],
+      "category": "Движение"
+    },
+    {
+      "id": "shake-cut",
+      "name": "Тряска на стыке",
+      "kind": "transition",
+      "description": "Резкая камерная тряска вокруг склейки для агрессивного ритмичного монтажа.",
+      "version": "1.0.0",
+      "size_bytes": 2494,
+      "files": [
+        "effects/shake-cut/manifest.toml",
+        "effects/shake-cut/shader.glsl",
+        "effects/shake-cut/shader.wgsl"
+      ],
+      "category": "Биты / Динамика"
+    }
+  ]
+}

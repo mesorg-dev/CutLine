@@ -70,6 +70,18 @@ pub enum CoreError {
     #[error("Segment name must not be empty")]
     InvalidSegmentName,
 
+    #[error("Effect instance not found: {0}")]
+    EffectInstanceNotFound(String),
+
+    #[error("Invalid effect parameter '{key}': {reason}")]
+    InvalidEffectParam { key: String, reason: String },
+
+    #[error("Invalid effect manifest: {0}")]
+    InvalidEffectManifest(String),
+
+    #[error("Invalid effects catalog index: {0}")]
+    InvalidCatalogIndex(String),
+
     #[error("Serialization error: {0}")]
     Serialization(String),
 }

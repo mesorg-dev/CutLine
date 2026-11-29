@@ -95,6 +95,8 @@ class CompositionBuilderTest {
         sourceInMs = sourceInMs,
         sourceOutMs = sourceInMs + (durationMs.toDouble() * speed).toULong(),
         speed = speed,
+        transitionIn = null,
+        effects = emptyList(),
     )
 
     @Test

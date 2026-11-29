@@ -9,4 +9,5 @@ cutline-audio = { path = "../cutline-audio" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+toml.workspace = true
 uuid.workspace = true

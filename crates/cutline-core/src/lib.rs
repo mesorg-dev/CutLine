@@ -1,8 +1,13 @@
+pub mod effects;
 pub mod error;
 pub mod models;
 pub mod project;
 pub mod timeline;
 
+pub use effects::{
+    parse_catalog_index, parse_effect_manifest, CatalogEntry, CatalogIndex, EffectKind,
+    EffectManifest, EffectParamSpec,
+};
 pub use error::CoreError;
 pub use models::{
     BeatTrackState, BitrateMode, ClipSegment, EffectInstance, ExportConfig, ExportFormat,
@@ -17,12 +22,14 @@ pub use project::{
     serialize_project, validate_project_params, validate_proxy_config,
 };
 pub use timeline::{
-    add_clip_to_track, add_media_asset, add_segment, add_segment_to_timeline, add_track,
-    clear_work_area, delete_clip, delete_segment, delete_track, duplicate_clip, frame_duration_ms,
-    move_clip, quantize_to_frame, set_asset_proxy_path, set_asset_waveform_peaks, set_clip_speed,
-    set_work_area, snap_time, split_clip, toggle_track_mute, total_timeline_duration_ms,
-    trim_clip, update_proxy_config, EditFeedback, ProjectHistory, SnapResult, SnapTarget,
-    TrimEdge, MAX_HISTORY_STEPS,
+    add_clip_effect, add_clip_to_track, add_media_asset, add_segment, add_segment_to_timeline,
+    add_track, clamp_transition_duration_ms, clear_clip_transition_in, clear_work_area, delete_clip,
+    delete_segment, delete_track, duplicate_clip, frame_duration_ms, move_clip, quantize_to_frame,
+    remove_clip_effect, set_asset_proxy_path, set_asset_waveform_peaks, set_clip_effect_param,
+    set_clip_speed, set_clip_transition_in, set_work_area, snap_time, split_clip,
+    toggle_clip_effect, toggle_track_mute, total_timeline_duration_ms, trim_clip,
+    update_proxy_config, EditFeedback, ProjectHistory, SnapResult, SnapTarget, TrimEdge,
+    MAX_HISTORY_STEPS, MIN_TRANSITION_DURATION_MS,
 };
 
 #[cfg(test)]
@@ -742,5 +749,208 @@ mod tests {
         assert!(project.segments.is_empty());
         clear_work_area(&mut project);
         assert_eq!(project.work_area, None);
+    }
+
+    #[test]
+    fn effects_catalog_index_and_all_manifests_are_valid() {
+        use std::fs;
+        use std::path::Path;
+
+        let catalog_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("effects-catalog");
+        let index_path = catalog_root.join("index.json");
+        let index_json = fs::read_to_string(&index_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", index_path.display()));
+        let catalog = parse_catalog_index(&index_json).expect("index.json must parse cleanly");
+
+        assert_eq!(catalog.packages.len(), 10);
+        let effect_count = catalog
+            .packages
+            .iter()
+            .filter(|p| p.kind == EffectKind::Effect)
+            .count();
+        let transition_count = catalog
+            .packages
+            .iter()
+            .filter(|p| p.kind == EffectKind::Transition)
+            .count();
+        assert_eq!(effect_count, 5);
+        assert_eq!(transition_count, 5);
+
+        for entry in &catalog.packages {
+            let mut total_bytes = 0_u64;
+            for rel_file in &entry.files {
+                let full_path = catalog_root.join(rel_file);
+                let meta = fs::metadata(&full_path).unwrap_or_else(|e| {
+                    panic!("missing catalog file {}: {e}", full_path.display())
+                });
+                assert!(meta.len() > 0, "file {} must not be empty", rel_file);
+                total_bytes += meta.len();
+            }
+            assert_eq!(
+                entry.size_bytes, total_bytes,
+                "size_bytes mismatch for {}",
+                entry.id
+            );
+
+            let manifest_path = catalog_root
+                .join("effects")
+                .join(&entry.id)
+                .join("manifest.toml");
+            let manifest_toml = fs::read_to_string(&manifest_path)
+                .unwrap_or_else(|e| panic!("missing {}: {e}", manifest_path.display()));
+            let manifest = parse_effect_manifest(&manifest_toml)
+                .unwrap_or_else(|e| panic!("invalid manifest {}: {e}", entry.id));
+
+            assert_eq!(manifest.id, entry.id);
+            assert_eq!(manifest.name, entry.name);
+            assert_eq!(manifest.kind, entry.kind);
+            assert_eq!(manifest.version, entry.version);
+            assert_eq!(manifest.category, entry.category);
+            assert_eq!(manifest.description, entry.description);
+            assert!(!manifest.params.is_empty());
+
+            let glsl_path = catalog_root
+                .join("effects")
+                .join(&entry.id)
+                .join(&manifest.shader_glsl);
+            let glsl_src = fs::read_to_string(&glsl_path).expect("shader.glsl must exist");
+            assert!(glsl_src.contains("uTexSampler"));
+            assert!(glsl_src.contains("outColor"));
+
+            let wgsl_path = catalog_root
+                .join("effects")
+                .join(&entry.id)
+                .join(&manifest.shader_wgsl);
+            let wgsl_src = fs::read_to_string(&wgsl_path).expect("shader.wgsl must exist");
+            assert!(wgsl_src.contains("@fragment"));
+        }
+    }
+
+    #[test]
+    fn parse_effect_manifest_and_catalog_reject_invalid_inputs() {
+        let bad_toml = r#"
+id = "broken"
+name = "Broken"
+kind = "effect"
+version = "1.0.0"
+category = "Test"
+description = "Bad range"
+shader_glsl = "shader.glsl"
+shader_wgsl = "shader.wgsl"
+
+[[params]]
+key = "amount"
+label = "Amount"
+default = 2.0
+min = 0.0
+max = 1.0
+step = 0.1
+"#;
+        assert!(matches!(
+            parse_effect_manifest(bad_toml),
+            Err(CoreError::InvalidEffectManifest(_))
+        ));
+
+        let dup_catalog = r#"{
+            "schema_version": 1,
+            "packages": [
+                { "id": "a", "name": "A", "kind": "effect", "description": "d", "version": "1.0.0", "size_bytes": 10, "files": ["f"], "category": "c" },
+                { "id": "a", "name": "B", "kind": "effect", "description": "d", "version": "1.0.0", "size_bytes": 10, "files": ["f"], "category": "c" }
+            ]
+        }"#;
+        assert!(matches!(
+            parse_catalog_index(dup_catalog),
+            Err(CoreError::InvalidCatalogIndex(_))
+        ));
+    }
+
+    #[test]
+    fn clip_effects_and_transitions_crud_clamping_and_undo_work() {
+        use std::collections::BTreeMap;
+
+        let (mut project, video_asset, _) = test_project_with_video_and_audio_assets();
+        let v1 = project.tracks[0].id.clone();
+        let clip_id =
+            add_clip_to_track(&mut project, &v1, &video_asset, Some(0), 0, 2000, 1.0).unwrap();
+
+        let mut history = ProjectHistory::new();
+        history.push_snapshot(project.clone());
+
+        let mut defaults = BTreeMap::new();
+        defaults.insert("exposure".to_string(), 0.25);
+        defaults.insert("contrast".to_string(), 1.1);
+        let inst_id = add_clip_effect(&mut project, &clip_id, "color-basic", defaults).unwrap();
+        assert_eq!(project.tracks[0].clips[0].effects.len(), 1);
+        assert!(project.tracks[0].clips[0].effects[0].enabled);
+
+        history.push_snapshot(project.clone());
+        let enabled = toggle_clip_effect(&mut project, &clip_id, &inst_id).unwrap();
+        assert!(!enabled);
+        assert!(!project.tracks[0].clips[0].effects[0].enabled);
+
+        history.push_snapshot(project.clone());
+        set_clip_effect_param(&mut project, &clip_id, &inst_id, "exposure", 0.85).unwrap();
+        assert!(
+            (project.tracks[0].clips[0].effects[0].params["exposure"] - 0.85).abs() < 0.0001
+        );
+        assert!(matches!(
+            set_clip_effect_param(&mut project, &clip_id, &inst_id, "exposure", f32::NAN),
+            Err(CoreError::InvalidEffectParam { .. })
+        ));
+
+        // Transition duration clamped to [50 .. clip_duration / 2] = [50 .. 1000]
+        history.push_snapshot(project.clone());
+        let mut tr_params = BTreeMap::new();
+        tr_params.insert("intensity".to_string(), 0.9);
+        set_clip_transition_in(&mut project, &clip_id, "flash-white", 5000, tr_params).unwrap();
+        assert_eq!(
+            project.tracks[0].clips[0]
+                .transition_in
+                .as_ref()
+                .unwrap()
+                .duration_ms,
+            1000
+        );
+
+        set_clip_transition_in(&mut project, &clip_id, "flash-white", 10, BTreeMap::new())
+            .unwrap();
+        assert_eq!(
+            project.tracks[0].clips[0]
+                .transition_in
+                .as_ref()
+                .unwrap()
+                .duration_ms,
+            50
+        );
+
+        // Serialization roundtrip preserves effects and transitions
+        let json = serialize_project(&project).unwrap();
+        let reloaded = deserialize_project(&json).unwrap();
+        assert_eq!(reloaded.tracks[0].clips[0].effects.len(), 1);
+        assert_eq!(
+            reloaded.tracks[0].clips[0]
+                .transition_in
+                .as_ref()
+                .unwrap()
+                .transition_id,
+            "flash-white"
+        );
+
+        // Clear transition & remove effect, then Undo back
+        history.push_snapshot(project.clone());
+        clear_clip_transition_in(&mut project, &clip_id).unwrap();
+        assert!(project.tracks[0].clips[0].transition_in.is_none());
+
+        history.push_snapshot(project.clone());
+        remove_clip_effect(&mut project, &clip_id, &inst_id).unwrap();
+        assert!(project.tracks[0].clips[0].effects.is_empty());
+
+        assert!(history.undo(&mut project));
+        assert_eq!(project.tracks[0].clips[0].effects.len(), 1);
+        assert!(history.undo(&mut project));
+        assert!(project.tracks[0].clips[0].transition_in.is_some());
     }
 }

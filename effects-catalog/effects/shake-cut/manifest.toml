@@ -1,0 +1,24 @@
+id = "shake-cut"
+name = "Тряска на стыке"
+kind = "transition"
+version = "1.0.0"
+category = "Биты / Динамика"
+description = "Резкая камерная тряска вокруг склейки для агрессивного ритмичного монтажа."
+shader_glsl = "shader.glsl"
+shader_wgsl = "shader.wgsl"
+
+[[params]]
+key = "amplitude"
+label = "Амплитуда"
+default = 0.035
+min = 0.005
+max = 0.08
+step = 0.005
+
+[[params]]
+key = "frequency"
+label = "Частота"
+default = 24.0
+min = 8.0
+max = 50.0
+step = 2.0

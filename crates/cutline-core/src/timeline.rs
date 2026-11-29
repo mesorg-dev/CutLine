@@ -1,15 +1,18 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use uuid::Uuid;
 
 use crate::error::CoreError;
 use crate::models::{
-    ClipSegment, MediaAsset, MediaKind, Project, ProxyConfig, TimelineClip, Track, TrackKind,
-    WorkArea, MAX_CLIP_SPEED, MAX_EDIT_CLIP_SPEED, MIN_CLIP_SPEED, MIN_EDIT_CLIP_SPEED,
+    ClipSegment, EffectInstance, MediaAsset, MediaKind, Project, ProxyConfig, TimelineClip, Track,
+    TrackKind, TransitionRef, WorkArea, MAX_CLIP_SPEED, MAX_EDIT_CLIP_SPEED, MIN_CLIP_SPEED,
+    MIN_EDIT_CLIP_SPEED,
 };
 use crate::project::{now_epoch_ms, validate_proxy_config};
 
 pub const MAX_HISTORY_STEPS: usize = 50;
+pub const MIN_TRANSITION_DURATION_MS: u64 = 50;
+const MAX_ABS_EFFECT_PARAM: f32 = 10_000.0;
 
 /// Magnetic snap target on the timeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -526,6 +529,10 @@ pub fn trim_clip(
             let clip = &mut project.tracks[track_idx].clips[clip_idx];
             clip.timeline_start_ms = clamped_start;
             clip.source_in_ms = new_source_in;
+            let new_dur = clip.timeline_duration_ms();
+            if let Some(tr) = clip.transition_in.as_mut() {
+                tr.duration_ms = clamp_transition_duration_ms(new_dur, tr.duration_ms);
+            }
 
             let snapped = snap_res.snapped_to.is_some() && clamped_start == snap_res.time_ms;
             EditFeedback {
@@ -550,6 +557,10 @@ pub fn trim_clip(
 
             let clip = &mut project.tracks[track_idx].clips[clip_idx];
             clip.source_out_ms = new_source_out;
+            let new_dur = clip.timeline_duration_ms();
+            if let Some(tr) = clip.transition_in.as_mut() {
+                tr.duration_ms = clamp_transition_duration_ms(new_dur, tr.duration_ms);
+            }
             let actual_end = clip.timeline_end_ms();
 
             let snapped =
@@ -564,6 +575,189 @@ pub fn trim_clip(
 
     project.meta.updated_at_ms = now_epoch_ms();
     Ok(feedback)
+}
+
+/// Clamps incoming transition duration to `[50ms .. clip_duration / 2]` (never exceeding clip duration).
+pub fn clamp_transition_duration_ms(clip_duration_ms: u64, requested_ms: u64) -> u64 {
+    let safe_clip = clip_duration_ms.max(1);
+    let max_allowed = (safe_clip / 2)
+        .max(MIN_TRANSITION_DURATION_MS)
+        .min(safe_clip);
+    let min_allowed = MIN_TRANSITION_DURATION_MS.min(max_allowed);
+    requested_ms.clamp(min_allowed, max_allowed)
+}
+
+fn sanitize_param_map(params: BTreeMap<String, f32>) -> Result<BTreeMap<String, f32>, CoreError> {
+    let mut sanitized = BTreeMap::new();
+    for (key, value) in params {
+        if key.trim().is_empty() {
+            return Err(CoreError::InvalidEffectParam {
+                key,
+                reason: "parameter key must not be empty".to_string(),
+            });
+        }
+        if !value.is_finite() {
+            return Err(CoreError::InvalidEffectParam {
+                key,
+                reason: "parameter value must be finite".to_string(),
+            });
+        }
+        sanitized.insert(
+            key,
+            value.clamp(-MAX_ABS_EFFECT_PARAM, MAX_ABS_EFFECT_PARAM),
+        );
+    }
+    Ok(sanitized)
+}
+
+/// Attaches a new effect instance to `clip_id` and returns its generated instance UUID.
+pub fn add_clip_effect(
+    project: &mut Project,
+    clip_id: &str,
+    effect_id: &str,
+    default_params: BTreeMap<String, f32>,
+) -> Result<String, CoreError> {
+    if effect_id.trim().is_empty() {
+        return Err(CoreError::InvalidEffectParam {
+            key: "effect_id".to_string(),
+            reason: "effect_id must not be empty".to_string(),
+        });
+    }
+    let (track_idx, clip_idx) = find_clip_location(project, clip_id)?;
+    if project.tracks[track_idx].locked {
+        return Err(CoreError::TrackLocked(project.tracks[track_idx].id.clone()));
+    }
+    let params = sanitize_param_map(default_params)?;
+    let instance_id = Uuid::new_v4().to_string();
+    project.tracks[track_idx].clips[clip_idx]
+        .effects
+        .push(EffectInstance {
+            id: instance_id.clone(),
+            effect_id: effect_id.trim().to_string(),
+            enabled: true,
+            params,
+        });
+    project.meta.updated_at_ms = now_epoch_ms();
+    Ok(instance_id)
+}
+
+/// Removes an effect instance from `clip_id`.
+pub fn remove_clip_effect(
+    project: &mut Project,
+    clip_id: &str,
+    instance_id: &str,
+) -> Result<(), CoreError> {
+    let (track_idx, clip_idx) = find_clip_location(project, clip_id)?;
+    if project.tracks[track_idx].locked {
+        return Err(CoreError::TrackLocked(project.tracks[track_idx].id.clone()));
+    }
+    let effects = &mut project.tracks[track_idx].clips[clip_idx].effects;
+    let pos = effects
+        .iter()
+        .position(|e| e.id == instance_id)
+        .ok_or_else(|| CoreError::EffectInstanceNotFound(instance_id.to_string()))?;
+    effects.remove(pos);
+    project.meta.updated_at_ms = now_epoch_ms();
+    Ok(())
+}
+
+/// Toggles an effect instance on `clip_id` and returns its new `enabled` state.
+pub fn toggle_clip_effect(
+    project: &mut Project,
+    clip_id: &str,
+    instance_id: &str,
+) -> Result<bool, CoreError> {
+    let (track_idx, clip_idx) = find_clip_location(project, clip_id)?;
+    if project.tracks[track_idx].locked {
+        return Err(CoreError::TrackLocked(project.tracks[track_idx].id.clone()));
+    }
+    let effects = &mut project.tracks[track_idx].clips[clip_idx].effects;
+    let inst = effects
+        .iter_mut()
+        .find(|e| e.id == instance_id)
+        .ok_or_else(|| CoreError::EffectInstanceNotFound(instance_id.to_string()))?;
+    inst.enabled = !inst.enabled;
+    let enabled = inst.enabled;
+    project.meta.updated_at_ms = now_epoch_ms();
+    Ok(enabled)
+}
+
+/// Updates a parameter value on an effect instance, clamping out-of-range finite values.
+pub fn set_clip_effect_param(
+    project: &mut Project,
+    clip_id: &str,
+    instance_id: &str,
+    key: &str,
+    value: f32,
+) -> Result<(), CoreError> {
+    if key.trim().is_empty() {
+        return Err(CoreError::InvalidEffectParam {
+            key: key.to_string(),
+            reason: "parameter key must not be empty".to_string(),
+        });
+    }
+    if !value.is_finite() {
+        return Err(CoreError::InvalidEffectParam {
+            key: key.to_string(),
+            reason: "parameter value must be finite".to_string(),
+        });
+    }
+    let (track_idx, clip_idx) = find_clip_location(project, clip_id)?;
+    if project.tracks[track_idx].locked {
+        return Err(CoreError::TrackLocked(project.tracks[track_idx].id.clone()));
+    }
+    let effects = &mut project.tracks[track_idx].clips[clip_idx].effects;
+    let inst = effects
+        .iter_mut()
+        .find(|e| e.id == instance_id)
+        .ok_or_else(|| CoreError::EffectInstanceNotFound(instance_id.to_string()))?;
+    inst.params.insert(
+        key.trim().to_string(),
+        value.clamp(-MAX_ABS_EFFECT_PARAM, MAX_ABS_EFFECT_PARAM),
+    );
+    project.meta.updated_at_ms = now_epoch_ms();
+    Ok(())
+}
+
+/// Sets or updates the incoming transition on `clip_id`, clamping duration to `[50ms .. clip_duration / 2]`.
+pub fn set_clip_transition_in(
+    project: &mut Project,
+    clip_id: &str,
+    transition_id: &str,
+    duration_ms: u64,
+    params: BTreeMap<String, f32>,
+) -> Result<(), CoreError> {
+    if transition_id.trim().is_empty() {
+        return Err(CoreError::InvalidEffectParam {
+            key: "transition_id".to_string(),
+            reason: "transition_id must not be empty".to_string(),
+        });
+    }
+    let (track_idx, clip_idx) = find_clip_location(project, clip_id)?;
+    if project.tracks[track_idx].locked {
+        return Err(CoreError::TrackLocked(project.tracks[track_idx].id.clone()));
+    }
+    let sanitized_params = sanitize_param_map(params)?;
+    let clip = &mut project.tracks[track_idx].clips[clip_idx];
+    let clamped_duration = clamp_transition_duration_ms(clip.timeline_duration_ms(), duration_ms);
+    clip.transition_in = Some(TransitionRef {
+        transition_id: transition_id.trim().to_string(),
+        duration_ms: clamped_duration,
+        params: sanitized_params,
+    });
+    project.meta.updated_at_ms = now_epoch_ms();
+    Ok(())
+}
+
+/// Removes any incoming transition from `clip_id`.
+pub fn clear_clip_transition_in(project: &mut Project, clip_id: &str) -> Result<(), CoreError> {
+    let (track_idx, clip_idx) = find_clip_location(project, clip_id)?;
+    if project.tracks[track_idx].locked {
+        return Err(CoreError::TrackLocked(project.tracks[track_idx].id.clone()));
+    }
+    project.tracks[track_idx].clips[clip_idx].transition_in = None;
+    project.meta.updated_at_ms = now_epoch_ms();
+    Ok(())
 }
 
 /// Splits a clip into two adjacent clips at `split_at_ms` and returns `(left_id, right_id)`.
@@ -600,10 +794,14 @@ pub fn split_clip(
     let left_id = clip.id.clone();
     let right_id = Uuid::new_v4().to_string();
 
-    let left_clip = TimelineClip {
+    let mut left_clip = TimelineClip {
         source_out_ms: split_source_ms,
         ..clip.clone()
     };
+    let left_dur = left_clip.timeline_duration_ms();
+    if let Some(tr) = left_clip.transition_in.as_mut() {
+        tr.duration_ms = clamp_transition_duration_ms(left_dur, tr.duration_ms);
+    }
     let right_clip = TimelineClip {
         id: right_id.clone(),
         asset_id: clip.asset_id,
@@ -694,6 +892,10 @@ pub fn set_clip_speed(project: &mut Project, clip_id: &str, speed: f32) -> Resul
         .ok_or_else(|| CoreError::ClipNotFound(clip_id.to_string()))?;
 
     track.clips[clip_idx].speed = speed;
+    let new_dur = track.clips[clip_idx].timeline_duration_ms();
+    if let Some(tr) = track.clips[clip_idx].transition_in.as_mut() {
+        tr.duration_ms = clamp_transition_duration_ms(new_dur, tr.duration_ms);
+    }
     let mut prev_end = track.clips[clip_idx].timeline_end_ms();
 
     // Push subsequent clips on the same track right only as far as needed to prevent overlap.
