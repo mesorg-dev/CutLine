@@ -1,51 +1,89 @@
 package com.cutline.app.ui.screens
 
+import android.content.Intent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.CheckCircleOutline
+import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import com.cutline.app.logging.CutlineLogger
+import com.cutline.app.media.ExportConfigBuilder
+import com.cutline.app.media.ExportState
 import uniffi.cutline_ffi.FfiExportConfig
 import uniffi.cutline_ffi.FfiExportFormat
-import uniffi.cutline_ffi.FfiProjectMeta
+import uniffi.cutline_ffi.FfiTimelineSnapshot
 import uniffi.cutline_ffi.FfiVideoCodec
 import uniffi.cutline_ffi.calcRecommendedBitrate
 import java.util.Locale
 import kotlin.math.roundToInt
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ExportConfigSheet(
-    meta: FfiProjectMeta,
-    initialConfig: FfiExportConfig,
-    onApplyConfig: (FfiExportConfig) -> Unit,
+    snapshot: FfiTimelineSnapshot,
+    exportState: ExportState,
+    onSaveConfig: (FfiExportConfig) -> Unit,
+    onStartExport: (config: FfiExportConfig, workAreaOnly: Boolean) -> Unit,
+    onCancelExport: () -> Unit,
+    onResetExportState: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val meta = snapshot.meta
+    val initialConfig = snapshot.exportConfig
+    val hasWorkArea = snapshot.workArea != null
 
-    var format by remember(initialConfig) { mutableStateOf(initialConfig.format) }
+    var format by remember(initialConfig) {
+        mutableStateOf(
+            if (initialConfig.format == FfiExportFormat.MKV) FfiExportFormat.MP4 else initialConfig.format,
+        )
+    }
     var codec by remember(initialConfig) { mutableStateOf(initialConfig.codec) }
     var isManualBitrate by remember(initialConfig) {
         mutableStateOf(initialConfig.manualBitrateKbps != null)
@@ -55,123 +93,63 @@ fun ExportConfigSheet(
     }
     var manualBitrateMbps by remember(initialConfig, recommendedKbps) {
         val initialKbps = initialConfig.manualBitrateKbps ?: recommendedKbps
-        mutableFloatStateOf((initialKbps.toFloat() / 1000f).coerceIn(1f, 50f))
+        mutableFloatStateOf((initialKbps.toFloat() / 1000f).coerceIn(2f, 50f))
+    }
+    var audioBitrateKbps by remember(initialConfig) {
+        val raw = initialConfig.audioBitrateKbps.toInt()
+        val matched = ExportConfigBuilder.SUPPORTED_AUDIO_BITRATES_KBPS
+            .minByOrNull { kotlin.math.abs(it - raw) } ?: 192
+        mutableIntStateOf(matched)
+    }
+    var exportWorkAreaOnly by remember(hasWorkArea) { mutableStateOf(false) }
+
+    val targetDurationMs = remember(snapshot.totalDurationMs, snapshot.workArea, exportWorkAreaOnly) {
+        val area = snapshot.workArea
+        if (exportWorkAreaOnly && area != null) {
+            (area.endMs.toLong() - area.startMs.toLong()).coerceAtLeast(0L)
+        } else {
+            snapshot.totalDurationMs.toLong().coerceAtLeast(0L)
+        }
+    }
+
+    fun buildCurrentConfig(): FfiExportConfig {
+        val manualKbps = if (isManualBitrate) {
+            (manualBitrateMbps * 1000f).roundToInt().coerceIn(2_000, 50_000).toUInt()
+        } else {
+            null
+        }
+        return FfiExportConfig(
+            format = format,
+            codec = codec,
+            manualBitrateKbps = manualKbps,
+            audioBitrateKbps = audioBitrateKbps.toUInt(),
+        )
     }
 
     ModalBottomSheet(
-        onDismissRequest = onDismiss,
+        onDismissRequest = {
+            if (exportState !is ExportState.Exporting) {
+                onResetExportState()
+                onDismiss()
+            }
+        },
         sheetState = sheetState,
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         contentColor = MaterialTheme.colorScheme.onSurface,
     ) {
         Column(
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 24.dp)
                 .navigationBarsPadding(),
         ) {
             Text(
-                text = "Параметры экспорта",
+                text = "Экспорт видео",
                 style = MaterialTheme.typography.titleLarge,
             )
-
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = "Контейнер",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                val formats = listOf(FfiExportFormat.MP4 to "MP4", FfiExportFormat.MKV to "MKV")
-                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                    formats.forEachIndexed { idx, (item, label) ->
-                        SegmentedButton(
-                            selected = format == item,
-                            onClick = { format = item },
-                            shape = SegmentedButtonDefaults.itemShape(idx, formats.size),
-                        ) {
-                            Text(label)
-                        }
-                    }
-                }
-            }
-
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = "Видеокодек",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                val codecs = listOf(FfiVideoCodec.H264 to "H.264", FfiVideoCodec.H265 to "H.265 / HEVC")
-                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                    codecs.forEachIndexed { idx, (item, label) ->
-                        SegmentedButton(
-                            selected = codec == item,
-                            onClick = { codec = item },
-                            shape = SegmentedButtonDefaults.itemShape(idx, codecs.size),
-                        ) {
-                            Text(label)
-                        }
-                    }
-                }
-            }
-
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = "Битрейт видео",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                val modes = listOf(false to "Авто", true to "Вручную")
-                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                    modes.forEachIndexed { idx, (manual, label) ->
-                        SegmentedButton(
-                            selected = isManualBitrate == manual,
-                            onClick = { isManualBitrate = manual },
-                            shape = SegmentedButtonDefaults.itemShape(idx, modes.size),
-                        ) {
-                            Text(label)
-                        }
-                    }
-                }
-
-                if (isManualBitrate) {
-                    Row(
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(
-                            text = "Целевой битрейт",
-                            style = MaterialTheme.typography.bodyMedium,
-                        )
-                        Text(
-                            text = String.format(Locale.US, "%.1f Mbps", manualBitrateMbps),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                    }
-                    Slider(
-                        value = manualBitrateMbps,
-                        onValueChange = { manualBitrateMbps = it },
-                        valueRange = 1f..50f,
-                    )
-                } else {
-                    Text(
-                        text = String.format(
-                            Locale.US,
-                            "Автоматически для %dx%d · %d FPS: %.1f Mbps (%d kbps)",
-                            meta.width.toInt(),
-                            meta.height.toInt(),
-                            meta.fps.toInt(),
-                            recommendedKbps.toDouble() / 1000.0,
-                            recommendedKbps.toInt(),
-                        ),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
 
             Surface(
                 shape = RoundedCornerShape(10.dp),
@@ -180,34 +158,367 @@ fun ExportConfigSheet(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(
-                    text = "Настройки сохраняются в проект. Полноценный рендер видео подключится на Этапе 5.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(12.dp),
+                    text = "${meta.width}×${meta.height} · ${meta.fps} FPS · Длительность ${formatDurationMmSs(targetDurationMs)}",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                 )
             }
 
-            Button(
-                onClick = {
-                    val manualKbps = if (isManualBitrate) {
-                        (manualBitrateMbps * 1000f).roundToInt().coerceAtLeast(500).toUInt()
-                    } else {
-                        null
+            when (exportState) {
+                is ExportState.Exporting -> {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.padding(16.dp),
+                        ) {
+                            Row(
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    text = "Рендер видео… ${exportState.progressPercent}%",
+                                    style = MaterialTheme.typography.titleSmall,
+                                )
+                                Text(
+                                    text = formatDurationMmSs(exportState.elapsedMs),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            LinearProgressIndicator(
+                                progress = { exportState.progressPercent / 100f },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Text(
+                                text = "Рендерится с оригинальных исходников и GPU-эффектов.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
-                    onApplyConfig(
-                        FfiExportConfig(
-                            format = format,
-                            codec = codec,
-                            manualBitrateKbps = manualKbps,
-                            audioBitrateKbps = initialConfig.audioBitrateKbps,
-                        ),
-                    )
-                },
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text("Сохранить настройки экспорта")
+
+                    OutlinedButton(
+                        onClick = onCancelExport,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Отмена")
+                    }
+                }
+
+                is ExportState.Completed -> {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = Color(0xFF1A2C21),
+                        border = BorderStroke(1.dp, Color(0xFF7EC898)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.padding(14.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.CheckCircleOutline,
+                                    contentDescription = null,
+                                    tint = Color(0xFF7EC898),
+                                )
+                                Text(
+                                    text = "Экспорт завершён!",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = Color(0xFF7EC898),
+                                )
+                            }
+                            Text(
+                                text = "${exportState.displayName} · ${formatMb(exportState.fileSizeBytes)} (${formatDurationMmSs(exportState.elapsedMs)})",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = "Сохранено: ${exportState.locationLabel}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        FilledTonalButton(
+                            onClick = {
+                                val uri = exportState.shareUri
+                                if (uri == null) return@FilledTonalButton
+                                runCatching {
+                                    val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                                        setDataAndType(uri, "video/mp4")
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    context.startActivity(Intent.createChooser(viewIntent, "Открыть видео"))
+                                }.onFailure { err ->
+                                    CutlineLogger.e("ExportSheet", "Failed to open video", err)
+                                }
+                            },
+                            enabled = exportState.shareUri != null,
+                            contentPadding = PaddingValues(vertical = 10.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.Outlined.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Открыть")
+                        }
+
+                        Button(
+                            onClick = {
+                                val uri = exportState.shareUri
+                                if (uri == null) return@Button
+                                runCatching {
+                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "video/mp4"
+                                        putExtra(Intent.EXTRA_STREAM, uri)
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    context.startActivity(Intent.createChooser(shareIntent, "Поделиться видео"))
+                                }.onFailure { err ->
+                                    CutlineLogger.e("ExportSheet", "Failed to share video", err)
+                                }
+                            },
+                            enabled = exportState.shareUri != null,
+                            contentPadding = PaddingValues(vertical = 10.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Поделиться")
+                        }
+                    }
+
+                    OutlinedButton(
+                        onClick = onResetExportState,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Новый экспорт")
+                    }
+                }
+
+                else -> {
+                    if (exportState is ExportState.Failed) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = exportState.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.padding(12.dp),
+                            )
+                        }
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "Контейнер",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                            SegmentedButton(
+                                selected = format == FfiExportFormat.MP4,
+                                onClick = { format = FfiExportFormat.MP4 },
+                                shape = SegmentedButtonDefaults.itemShape(0, 2),
+                            ) {
+                                Text("MP4")
+                            }
+                            SegmentedButton(
+                                selected = false,
+                                enabled = false,
+                                onClick = {},
+                                shape = SegmentedButtonDefaults.itemShape(1, 2),
+                            ) {
+                                Text("MKV (скоро на ПК)")
+                            }
+                        }
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "Видеокодек",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        val codecs = listOf(
+                            FfiVideoCodec.H264 to "H.264 (AVC)",
+                            FfiVideoCodec.H265 to "H.265 (HEVC)",
+                        )
+                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                            codecs.forEachIndexed { idx, (item, label) ->
+                                SegmentedButton(
+                                    selected = codec == item,
+                                    onClick = { codec = item },
+                                    shape = SegmentedButtonDefaults.itemShape(idx, codecs.size),
+                                ) {
+                                    Text(label)
+                                }
+                            }
+                        }
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "Битрейт видео",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        val modes = listOf(false to "Авто", true to "Вручную")
+                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                            modes.forEachIndexed { idx, (manual, label) ->
+                                SegmentedButton(
+                                    selected = isManualBitrate == manual,
+                                    onClick = { isManualBitrate = manual },
+                                    shape = SegmentedButtonDefaults.itemShape(idx, modes.size),
+                                ) {
+                                    Text(label)
+                                }
+                            }
+                        }
+
+                        if (isManualBitrate) {
+                            Row(
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    text = "Целевой битрейт",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                )
+                                Text(
+                                    text = String.format(Locale.US, "%.0f Мбит/с", manualBitrateMbps),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                            Slider(
+                                value = manualBitrateMbps,
+                                onValueChange = { manualBitrateMbps = it.roundToInt().toFloat() },
+                                valueRange = 2f..50f,
+                            )
+                        } else {
+                            Text(
+                                text = String.format(
+                                    Locale.US,
+                                    "Автоматически (cutline-core): %.1f Мбит/с",
+                                    recommendedKbps.toDouble() / 1000.0,
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "Битрейт аудио",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            ExportConfigBuilder.SUPPORTED_AUDIO_BITRATES_KBPS.forEach { kbps ->
+                                FilterChip(
+                                    selected = audioBitrateKbps == kbps,
+                                    onClick = { audioBitrateKbps = kbps },
+                                    label = { Text("$kbps kbps") },
+                                )
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Экспорт только выделенной зоны",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (hasWorkArea) {
+                                    MaterialTheme.colorScheme.onSurface
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                            )
+                            Text(
+                                text = if (hasWorkArea) {
+                                    "Экспортирует диапазон Work Area [Начало..Конец]"
+                                } else {
+                                    "Задайте Work Area на таймлайне, чтобы включить"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = exportWorkAreaOnly && hasWorkArea,
+                            enabled = hasWorkArea,
+                            onCheckedChange = { exportWorkAreaOnly = it },
+                        )
+                    }
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                onSaveConfig(buildCurrentConfig())
+                                onDismiss()
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(0.45f),
+                        ) {
+                            Text("Сохранить")
+                        }
+                        Button(
+                            onClick = {
+                                val cfg = buildCurrentConfig()
+                                onSaveConfig(cfg)
+                                onStartExport(cfg, exportWorkAreaOnly && hasWorkArea)
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(0.55f),
+                        ) {
+                            Text("Экспортировать")
+                        }
+                    }
+                }
             }
         }
     }
+}
+
+private fun formatDurationMmSs(ms: Long): String {
+    val totalSec = (ms.coerceAtLeast(0L) + 500L) / 1000L
+    val mins = totalSec / 60L
+    val secs = totalSec % 60L
+    return String.format(Locale.US, "%02d:%02d", mins, secs)
+}
+
+private fun formatMb(bytes: Long): String {
+    val mb = bytes.coerceAtLeast(0L).toDouble() / (1024.0 * 1024.0)
+    return String.format(Locale.US, "%.1f МБ", mb)
 }

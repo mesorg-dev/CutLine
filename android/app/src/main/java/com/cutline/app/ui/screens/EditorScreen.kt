@@ -106,6 +106,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.cutline.app.data.ProjectRepository
 import com.cutline.app.effects.EffectsRepository
 import com.cutline.app.logging.CutlineLogger
+import com.cutline.app.media.ExportEngine
 import com.cutline.app.media.MediaImporter
 import com.cutline.app.media.PrerenderState
 import com.cutline.app.media.ProxyGenerator
@@ -157,6 +158,9 @@ fun EditorScreen(
     }
     val prerenderer = remember(session, projectId) {
         WorkAreaPrerenderer(context.applicationContext, scope, projectId, effectsRepository)
+    }
+    val exportEngine = remember(session, projectId) {
+        ExportEngine(context.applicationContext, scope, effectsRepository)
     }
 
     var installedEffects by remember(effectsRepository) {
@@ -231,6 +235,7 @@ fun EditorScreen(
     val isVideoVisible by playbackController.isVideoVisible.collectAsState()
     val videoSurfaceReady by playbackController.videoSurfaceReady.collectAsState()
     val prerenderState by prerenderer.state.collectAsState()
+    val exportState by exportEngine.state.collectAsState()
     val proxyStatuses by proxyGenerator.statuses.collectAsState()
 
     LaunchedEffect(prerenderState) {
@@ -266,6 +271,7 @@ fun EditorScreen(
             isSessionDisposed = true
             playbackController.release()
             prerenderer.release()
+            exportEngine.release()
             proxyGenerator.release()
             thumbnailCache.clear()
             runCatching { session.close() }
@@ -1014,15 +1020,21 @@ fun EditorScreen(
 
     if (showExportSheet) {
         ExportConfigSheet(
-            meta = snapshot.meta,
-            initialConfig = snapshot.exportConfig,
-            onApplyConfig = { newConfig ->
+            snapshot = snapshot,
+            exportState = exportState,
+            onSaveConfig = { newConfig ->
                 runCatching {
                     session.setExportConfig(newConfig)
                     refreshSnapshot(saveAfter = true)
-                    showExportSheet = false
                 }.onFailure { showError(it) }
             },
+            onStartExport = { cfg, workAreaOnly ->
+                playbackController.pause()
+                prerenderer.cancel()
+                exportEngine.startExport(snapshot, cfg, workAreaOnly)
+            },
+            onCancelExport = { exportEngine.cancel() },
+            onResetExportState = { exportEngine.resetState() },
             onDismiss = { showExportSheet = false },
         )
     }
