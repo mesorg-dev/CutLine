@@ -40,15 +40,30 @@ jobs:
       - name: Run Rust workspace tests
         run: cargo test --workspace
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Ensure Android NDK is available
+      - name: Set up Android SDK & NDK
         run: |
+          if [ -z "${ANDROID_HOME:-}" ] && [ -d "/usr/local/lib/android/sdk" ]; then
+            ANDROID_HOME="/usr/local/lib/android/sdk"
+            echo "ANDROID_HOME=${ANDROID_HOME}" >> "$GITHUB_ENV"
+          fi
+          echo "ANDROID_HOME=${ANDROID_HOME:-unset}"
+          SDKMANAGER=$(command -v sdkmanager || find "${ANDROID_HOME}" -name sdkmanager -type f 2>/dev/null | head -n 1 || true)
+          if [ -n "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          fi
           if [ -z "${ANDROID_NDK_HOME:-}" ] || [ ! -d "${ANDROID_NDK_HOME}" ]; then
-            NDK_VERSION="27.2.12479018"
-            yes | sdkmanager "ndk;${NDK_VERSION}"
-            echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+            NDK_DIR=$(find "${ANDROID_HOME}/ndk" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$NDK_DIR" ]; then
+              echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
+              echo "Detected ANDROID_NDK_HOME=${NDK_DIR}"
+            elif [ -n "$SDKMANAGER" ]; then
+              NDK_VERSION="27.2.12479018"
+              yes | "$SDKMANAGER" "ndk;${NDK_VERSION}"
+              echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+            else
+              echo "ERROR: Android NDK not found and sdkmanager unavailable" >&2
+              exit 1
+            fi
           else
             echo "Using preinstalled ANDROID_NDK_HOME=${ANDROID_NDK_HOME}"
           fi
