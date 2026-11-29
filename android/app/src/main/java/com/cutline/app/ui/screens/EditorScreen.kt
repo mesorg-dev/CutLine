@@ -15,6 +15,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,12 +30,16 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.CompareArrows
 import androidx.compose.material.icons.automirrored.outlined.Redo
 import androidx.compose.material.icons.automirrored.outlined.Undo
 import androidx.compose.material.icons.outlined.Audiotrack
+import androidx.compose.material.icons.outlined.AutoFixHigh
 import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.CheckCircleOutline
 import androidx.compose.material.icons.outlined.ChevronLeft
@@ -52,6 +57,7 @@ import androidx.compose.material.icons.outlined.MovieFilter
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Speed
+import androidx.compose.material.icons.outlined.Storefront
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.Videocam
 import androidx.compose.material3.AlertDialog
@@ -98,6 +104,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.cutline.app.data.ProjectRepository
+import com.cutline.app.effects.EffectsRepository
 import com.cutline.app.logging.CutlineLogger
 import com.cutline.app.media.MediaImporter
 import com.cutline.app.media.PrerenderState
@@ -111,6 +118,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.cutline_ffi.FfiBeatFocus
+import uniffi.cutline_ffi.FfiEffectKind
 import uniffi.cutline_ffi.FfiException
 import uniffi.cutline_ffi.FfiMediaKind
 import uniffi.cutline_ffi.FfiTimelineClip
@@ -142,12 +150,17 @@ fun EditorScreen(
     }
 
     val mediaImporter = remember(context) { MediaImporter(context.applicationContext) }
+    val effectsRepository = remember(context) { EffectsRepository(context.applicationContext) }
     val thumbnailCache = remember { ThumbnailCache() }
     val playbackController = remember(session) {
-        TimelinePlaybackController(context.applicationContext, scope)
+        TimelinePlaybackController(context.applicationContext, scope, effectsRepository)
     }
     val prerenderer = remember(session, projectId) {
-        WorkAreaPrerenderer(context.applicationContext, scope, projectId)
+        WorkAreaPrerenderer(context.applicationContext, scope, projectId, effectsRepository)
+    }
+
+    var installedEffects by remember(effectsRepository) {
+        mutableStateOf(effectsRepository.listInstalledPackages())
     }
 
     var snapshot by remember(session) { mutableStateOf(session.getSnapshot()) }
@@ -168,6 +181,10 @@ fun EditorScreen(
     var showSpeedDialog by remember { mutableStateOf(false) }
     var showTrackMenu by remember { mutableStateOf(false) }
     var showEditorMenu by remember { mutableStateOf(false) }
+    var showEffectsStoreSheet by remember { mutableStateOf(false) }
+    var effectsStoreInitialTab by remember { mutableStateOf(FfiEffectKind.EFFECT) }
+    var showClipEffectsSheet by remember { mutableStateOf(false) }
+    var showClipTransitionSheet by remember { mutableStateOf(false) }
     var isSessionDisposed by remember(session) { mutableStateOf(false) }
 
     fun autosaveAsync() {
@@ -381,6 +398,16 @@ fun EditorScreen(
         }
     }
 
+    val selectedClipIsVideo = remember(snapshot, selectedClipId) {
+        if (selectedClipId == null) {
+            false
+        } else {
+            snapshot.tracks.any { track ->
+                track.kind == FfiTrackKind.VIDEO && track.clips.any { it.id == selectedClipId }
+            }
+        }
+    }
+
     val canSplitAtPlayhead = remember(selectedClip, playheadMs, snapshot.meta.fps) {
         val clip = selectedClip ?: return@remember false
         val frameMs = (1000.0 / snapshot.meta.fps.toDouble().coerceAtLeast(1.0)).toLong().coerceAtLeast(1L)
@@ -498,6 +525,20 @@ fun EditorScreen(
                                 onDismissRequest = { showEditorMenu = false },
                             ) {
                                 DropdownMenuItem(
+                                    text = { Text("Магазин эффектов") },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Storefront,
+                                            contentDescription = null,
+                                        )
+                                    },
+                                    onClick = {
+                                        showEditorMenu = false
+                                        effectsStoreInitialTab = FfiEffectKind.EFFECT
+                                        showEffectsStoreSheet = true
+                                    },
+                                )
+                                DropdownMenuItem(
                                     text = { Text("Логи и диагностика") },
                                     leadingIcon = {
                                         Icon(
@@ -527,6 +568,7 @@ fun EditorScreen(
         bottomBar = {
             EditorBottomToolbar(
                 selectedClip = selectedClip,
+                selectedClipIsVideo = selectedClipIsVideo,
                 canSplit = canSplitAtPlayhead,
                 showTrackMenu = showTrackMenu,
                 onDismissTrackMenu = { showTrackMenu = false },
@@ -548,6 +590,18 @@ fun EditorScreen(
                     showSlicerSheet = true
                 },
                 onOpenBeats = { showBeatSheet = true },
+                onOpenStore = {
+                    effectsStoreInitialTab = FfiEffectKind.EFFECT
+                    showEffectsStoreSheet = true
+                },
+                onOpenClipEffects = {
+                    installedEffects = effectsRepository.listInstalledPackages()
+                    showClipEffectsSheet = true
+                },
+                onOpenClipTransition = {
+                    installedEffects = effectsRepository.listInstalledPackages()
+                    showClipTransitionSheet = true
+                },
                 onSplitClip = {
                     val clip = selectedClip ?: return@EditorBottomToolbar
                     playbackController.pause()
@@ -811,6 +865,11 @@ fun EditorScreen(
                         refreshSnapshot(saveAfter = false)
                     }.onFailure { CutlineLogger.logFfiError("EditorScreen", "cancelGesture", it) }
                 },
+                onOpenClipTransition = { clipId ->
+                    selectedClipId = clipId
+                    installedEffects = effectsRepository.listInstalledPackages()
+                    showClipTransitionSheet = true
+                },
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(0.64f),
@@ -980,6 +1039,88 @@ fun EditorScreen(
                 }.onFailure { showError(it) }
             },
             onDismiss = { showSpeedDialog = false },
+        )
+    }
+
+    if (showClipEffectsSheet && selectedClip != null && selectedClipIsVideo) {
+        ClipEffectsSheet(
+            clip = selectedClip,
+            installedPackages = installedEffects,
+            onAddEffect = { effectId, defaults ->
+                runCatching {
+                    session.addClipEffect(selectedClip.id, effectId, defaults)
+                    refreshSnapshot(saveAfter = true)
+                }.onFailure { showError(it) }
+            },
+            onToggleEffect = { instanceId ->
+                runCatching {
+                    session.toggleClipEffect(selectedClip.id, instanceId)
+                    refreshSnapshot(saveAfter = true)
+                }.onFailure { showError(it) }
+            },
+            onRemoveEffect = { instanceId ->
+                runCatching {
+                    session.removeClipEffect(selectedClip.id, instanceId)
+                    refreshSnapshot(saveAfter = true)
+                }.onFailure { showError(it) }
+            },
+            onBeginParamDrag = {
+                runCatching { session.beginGesture() }
+                    .onFailure { CutlineLogger.logFfiError("EditorScreen", "beginGesture", it) }
+            },
+            onChangeParam = { effectId, instanceId, key, value, allParams ->
+                playbackController.updateLiveEffectParam(effectId, instanceId, allParams)
+                runCatching {
+                    session.setClipEffectParam(selectedClip.id, instanceId, key, value, false)
+                    refreshSnapshot(saveAfter = false)
+                }.onFailure { showError(it) }
+            },
+            onFinishParamDrag = {
+                refreshSnapshot(saveAfter = true)
+            },
+            onOpenStore = {
+                showClipEffectsSheet = false
+                effectsStoreInitialTab = FfiEffectKind.EFFECT
+                showEffectsStoreSheet = true
+            },
+            onDismiss = { showClipEffectsSheet = false },
+        )
+    }
+
+    if (showClipTransitionSheet && selectedClip != null && selectedClipIsVideo) {
+        ClipTransitionSheet(
+            clip = selectedClip,
+            installedPackages = installedEffects,
+            onApplyTransition = { transitionId, durationMs, params ->
+                runCatching {
+                    session.setClipTransitionIn(selectedClip.id, transitionId, durationMs, params)
+                    refreshSnapshot(saveAfter = true)
+                }.onFailure { showError(it) }
+            },
+            onClearTransition = {
+                runCatching {
+                    session.clearClipTransitionIn(selectedClip.id)
+                    refreshSnapshot(saveAfter = true)
+                }.onFailure { showError(it) }
+            },
+            onOpenStore = {
+                showClipTransitionSheet = false
+                effectsStoreInitialTab = FfiEffectKind.TRANSITION
+                showEffectsStoreSheet = true
+            },
+            onDismiss = { showClipTransitionSheet = false },
+        )
+    }
+
+    if (showEffectsStoreSheet) {
+        EffectsStoreSheet(
+            repository = effectsRepository,
+            initialTab = effectsStoreInitialTab,
+            onPackagesChanged = {
+                installedEffects = effectsRepository.listInstalledPackages()
+                playbackController.reloadInstalledEffects()
+            },
+            onDismiss = { showEffectsStoreSheet = false },
         )
     }
 }
@@ -1252,6 +1393,7 @@ private fun SmallChipButton(
 @Composable
 private fun EditorBottomToolbar(
     selectedClip: FfiTimelineClip?,
+    selectedClipIsVideo: Boolean,
     canSplit: Boolean,
     showTrackMenu: Boolean,
     onDismissTrackMenu: () -> Unit,
@@ -1261,6 +1403,9 @@ private fun EditorBottomToolbar(
     onAddTrack: (FfiTrackKind) -> Unit,
     onOpenSlicer: () -> Unit,
     onOpenBeats: () -> Unit,
+    onOpenStore: () -> Unit,
+    onOpenClipEffects: () -> Unit,
+    onOpenClipTransition: () -> Unit,
     onSplitClip: () -> Unit,
     onOpenSpeed: () -> Unit,
     onDuplicateClip: () -> Unit,
@@ -1276,31 +1421,31 @@ private fun EditorBottomToolbar(
         Column {
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             Row(
-                horizontalArrangement = Arrangement.SpaceEvenly,
+                horizontalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterHorizontally),
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 4.dp, vertical = 8.dp),
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 6.dp, vertical = 8.dp),
             ) {
                 if (selectedClip == null) {
                     ToolbarActionItem(
                         icon = Icons.Outlined.Videocam,
                         label = "+ Видео",
                         onClick = onAddVideo,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.widthIn(min = 58.dp).padding(horizontal = 4.dp),
                     )
                     ToolbarActionItem(
                         icon = Icons.Outlined.Audiotrack,
                         label = "+ Аудио",
                         onClick = onAddAudio,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.widthIn(min = 58.dp).padding(horizontal = 4.dp),
                     )
-                    Box(modifier = Modifier.weight(1f)) {
+                    Box(modifier = Modifier.widthIn(min = 64.dp).padding(horizontal = 4.dp)) {
                         ToolbarActionItem(
                             icon = Icons.Outlined.Layers,
                             label = "+ Дорожка",
                             onClick = onOpenTrackMenu,
-                            modifier = Modifier.fillMaxWidth(),
                         )
                         DropdownMenu(
                             expanded = showTrackMenu,
@@ -1320,47 +1465,67 @@ private fun EditorBottomToolbar(
                         icon = Icons.Outlined.MovieFilter,
                         label = "Нарезка",
                         onClick = onOpenSlicer,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.widthIn(min = 58.dp).padding(horizontal = 4.dp),
                     )
                     ToolbarActionItem(
                         icon = Icons.Outlined.GraphicEq,
                         label = "Биты",
                         onClick = onOpenBeats,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.widthIn(min = 54.dp).padding(horizontal = 4.dp),
+                    )
+                    ToolbarActionItem(
+                        icon = Icons.Outlined.Storefront,
+                        label = "Магазин",
+                        onClick = onOpenStore,
+                        modifier = Modifier.widthIn(min = 58.dp).padding(horizontal = 4.dp),
                     )
                 } else {
+                    if (selectedClipIsVideo) {
+                        ToolbarActionItem(
+                            icon = Icons.Outlined.AutoFixHigh,
+                            label = "Эффекты",
+                            onClick = onOpenClipEffects,
+                            modifier = Modifier.widthIn(min = 60.dp).padding(horizontal = 4.dp),
+                        )
+                        ToolbarActionItem(
+                            icon = Icons.AutoMirrored.Outlined.CompareArrows,
+                            label = "Переход",
+                            onClick = onOpenClipTransition,
+                            modifier = Modifier.widthIn(min = 60.dp).padding(horizontal = 4.dp),
+                        )
+                    }
                     ToolbarActionItem(
                         icon = Icons.Outlined.ContentCut,
                         label = "Разрезать",
                         enabled = canSplit,
                         onClick = onSplitClip,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.widthIn(min = 62.dp).padding(horizontal = 4.dp),
                     )
                     ToolbarActionItem(
                         icon = Icons.Outlined.Speed,
                         label = "Скорость",
                         onClick = onOpenSpeed,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.widthIn(min = 60.dp).padding(horizontal = 4.dp),
                     )
                     ToolbarActionItem(
                         icon = Icons.Outlined.ContentCopy,
-                        label = "Дублировать",
+                        label = "Дубль",
                         onClick = onDuplicateClip,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.widthIn(min = 54.dp).padding(horizontal = 4.dp),
                     )
                     ToolbarActionItem(
                         icon = Icons.Outlined.DeleteOutline,
                         label = "Удалить",
                         tint = MaterialTheme.colorScheme.error,
                         onClick = onDeleteClip,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.widthIn(min = 58.dp).padding(horizontal = 4.dp),
                     )
                     ToolbarActionItem(
                         icon = Icons.Outlined.Close,
                         label = "Снять",
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         onClick = onClearSelection,
-                        modifier = Modifier.weight(0.8f),
+                        modifier = Modifier.widthIn(min = 52.dp).padding(horizontal = 4.dp),
                     )
                 }
             }

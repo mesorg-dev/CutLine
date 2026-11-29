@@ -11,6 +11,7 @@ import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
 import androidx.media3.transformer.VideoEncoderSettings
+import com.cutline.app.effects.EffectsRepository
 import com.cutline.app.logging.CutlineLogger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -45,6 +46,7 @@ class WorkAreaPrerenderer(
     context: Context,
     private val scope: CoroutineScope,
     private val projectId: String,
+    private val effectsRepository: EffectsRepository? = null,
 ) {
     private val appContext: Context = context.applicationContext
     private val cacheDir: File = File(appContext.cacheDir, "prerender/$projectId").apply {
@@ -127,6 +129,10 @@ class WorkAreaPrerenderer(
                         snapshot.meta.height.toInt(),
                     )
                     val projectFps = snapshot.meta.fps.toInt().coerceIn(15, 60)
+                    val installedEffects = effectsRepository
+                        ?.listInstalledPackages()
+                        ?.associateBy { it.manifest.id }
+                        .orEmpty()
                     CompositionBuilder.buildMedia3Composition(
                         context = appContext,
                         snapshot = snapshot,
@@ -137,6 +143,7 @@ class WorkAreaPrerenderer(
                         outputHeight = previewH,
                         projectFps = projectFps,
                         allowEmptyTimeline = false,
+                        installedEffects = installedEffects,
                     )
                 }
             }

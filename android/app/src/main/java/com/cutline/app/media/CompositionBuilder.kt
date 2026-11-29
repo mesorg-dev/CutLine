@@ -19,6 +19,8 @@ import androidx.media3.transformer.Composition
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.EditedMediaItemSequence
 import androidx.media3.transformer.Effects
+import com.cutline.app.effects.EffectChainBuilder
+import com.cutline.app.effects.InstalledEffectPackage
 import com.cutline.app.logging.CutlineLogger
 import uniffi.cutline_ffi.FfiMediaAsset
 import uniffi.cutline_ffi.FfiTimelineClip
@@ -50,6 +52,8 @@ sealed interface PlannedVideoSegment {
         val sourceStartMs: Long,
         val sourceEndMs: Long,
         val speed: Float,
+        val segmentSourceOffsetMs: Long = 0L,
+        val nextClipOnTrack: FfiTimelineClip? = null,
     ) : PlannedVideoSegment
 }
 
@@ -177,7 +181,7 @@ object CompositionBuilder {
         val result = mutableListOf<PlannedVideoSegment>()
         var cursorMs = safeStart
 
-        for (clip in sorted) {
+        for ((clipIndex, clip) in sorted.withIndex()) {
             val clipStart = clip.timelineStartMs.toLong().coerceAtLeast(0L)
             val clipDur = clip.timelineDurationMs.toLong().coerceAtLeast(0L)
             if (clipDur <= 0L) continue
@@ -203,12 +207,14 @@ object CompositionBuilder {
             val speed = if (rawSpeed.isFinite()) rawSpeed.coerceIn(0.25f, 4.0f) else 1.0f
             val assetDuration = asset.durationMs.toLong().coerceAtLeast(2L)
             val srcInBase = clip.sourceInMs.toLong().coerceIn(0L, assetDuration - 1L)
-            val srcStartMs = (srcInBase + ((segStart - clipStart) * speed.toDouble()).roundToLong())
+            val segOffsetSourceMs = ((segStart - clipStart) * speed.toDouble()).roundToLong().coerceAtLeast(0L)
+            val srcStartMs = (srcInBase + segOffsetSourceMs)
                 .coerceIn(0L, assetDuration - 1L)
             val srcEndMs = (srcInBase + ((segEnd - clipStart) * speed.toDouble()).roundToLong())
                 .coerceIn(srcStartMs + 1L, assetDuration)
 
             val mediaPath = resolveEffectiveMediaPath(asset, useProxies)
+            val nextClip = sorted.getOrNull(clipIndex + 1)
             result.add(
                 PlannedVideoSegment.VideoClip(
                     clip = clip,
@@ -219,6 +225,8 @@ object CompositionBuilder {
                     sourceStartMs = srcStartMs,
                     sourceEndMs = srcEndMs,
                     speed = speed,
+                    segmentSourceOffsetMs = segOffsetSourceMs,
+                    nextClipOnTrack = nextClip,
                 ),
             )
             cursorMs = segEnd
@@ -326,7 +334,20 @@ object CompositionBuilder {
         outputHeight: Int,
         projectFps: Int,
         allowEmptyTimeline: Boolean = false,
-        extraVideoEffectsProvider: (PlannedVideoSegment.VideoClip) -> List<Effect> = { emptyList() },
+        installedEffects: Map<String, InstalledEffectPackage> = emptyMap(),
+        extraVideoEffectsProvider: (PlannedVideoSegment.VideoClip) -> List<Effect> = { seg ->
+            if (installedEffects.isEmpty()) {
+                emptyList()
+            } else {
+                EffectChainBuilder.buildClipEffects(
+                    clip = seg.clip,
+                    nextClipOnTrack = seg.nextClipOnTrack,
+                    installedPackages = installedEffects,
+                    segmentSourceOffsetMs = seg.segmentSourceOffsetMs,
+                    segmentSourceDurationMs = (seg.sourceEndMs - seg.sourceStartMs).coerceAtLeast(1L),
+                )
+            }
+        },
     ): Composition? {
         val audioPresenceCache = HashMap<String, Boolean>()
         val plan = planTimeline(

@@ -19,6 +19,9 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
+import com.cutline.app.effects.EffectChainBuilder
+import com.cutline.app.effects.EffectsRepository
+import com.cutline.app.effects.InstalledEffectPackage
 import com.cutline.app.logging.CutlineLogger
 import com.cutline.app.media.PrerenderState
 import com.cutline.app.ui.timeline.TimelineMath
@@ -41,12 +44,15 @@ import uniffi.cutline_ffi.FfiTimelineSnapshot
 import uniffi.cutline_ffi.FfiTrack
 import uniffi.cutline_ffi.FfiTrackKind
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.roundToLong
 
 private data class ActiveClipRef(
     val track: FfiTrack,
     val clip: FfiTimelineClip,
+    val nextClipOnTrack: FfiTimelineClip?,
     val asset: FfiMediaAsset,
     val sourcePosMs: Long,
     val timelineEndMs: Long,
@@ -74,6 +80,7 @@ private class ActiveAudioSlot(
 class TimelinePlaybackController(
     context: Context,
     private val scope: CoroutineScope,
+    private val effectsRepository: EffectsRepository? = null,
 ) {
     private val appContext: Context = context.applicationContext
 
@@ -100,6 +107,8 @@ class TimelinePlaybackController(
     private var snapshot: FfiTimelineSnapshot? = null
     private var useProxies: Boolean = true
     private var prerenderReady: PrerenderState.Ready? = null
+    private var installedEffects: Map<String, InstalledEffectPackage> = emptyMap()
+    private val liveEffectParams = ConcurrentHashMap<String, AtomicReference<FloatArray>>()
     private var playbackJob: Job? = null
 
     private val scrubRequests = MutableStateFlow<ScrubRequest?>(null)
@@ -192,6 +201,7 @@ class TimelinePlaybackController(
             snapshot = nextSnapshot
             useProxies = proxiesEnabled
             prerenderReady = readyPrerender
+            refreshInstalledEffectsLocked()
 
             val maxDuration = nextSnapshot.totalDurationMs.toLong()
             if (_playheadMs.value > maxDuration && maxDuration >= 0L) {
@@ -206,8 +216,98 @@ class TimelinePlaybackController(
                 if (activeVideo == null) {
                     _videoSurfaceReady.value = false
                     _previewBitmap.value = null
-                } else if (!_videoSurfaceReady.value) {
-                    requestScrubPreview(_playheadMs.value, exactOnly = true)
+                } else {
+                    val key = clipKey(activeVideo)
+                    if (activeVideoKey != null && activeVideoKey != key && _videoSurfaceReady.value) {
+                        val clipOffsetMs =
+                            (activeVideo.sourcePosMs - activeVideo.clip.sourceInMs.toLong())
+                                .coerceAtLeast(0L)
+                        acquirePlayerForClip(
+                            activeVideo = activeVideo,
+                            key = key,
+                            clipOffsetMs = clipOffsetMs,
+                            playWhenReady = false,
+                            seekParameters = SeekParameters.EXACT,
+                        )
+                    } else if (!_videoSurfaceReady.value) {
+                        requestScrubPreview(_playheadMs.value, exactOnly = true)
+                    }
+                }
+            }
+        }
+    }
+
+    fun reloadInstalledEffects() {
+        if (isReleased) return
+        runOnMain {
+            refreshInstalledEffectsLocked()
+            if (_isPlaying.value) {
+                syncPlayback(_playheadMs.value, forceSeek = false)
+            } else {
+                val activeVideo = findActiveVideoClip(_playheadMs.value) ?: return@runOnMain
+                val key = clipKey(activeVideo)
+                if (activeVideoKey != key) {
+                    val clipOffsetMs =
+                        (activeVideo.sourcePosMs - activeVideo.clip.sourceInMs.toLong())
+                            .coerceAtLeast(0L)
+                    acquirePlayerForClip(
+                        activeVideo = activeVideo,
+                        key = key,
+                        clipOffsetMs = clipOffsetMs,
+                        playWhenReady = false,
+                        seekParameters = SeekParameters.EXACT,
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Updates shader uniform parameters for [instanceId] in-place for zero-lag slider scrubbing
+     * and nudges ExoPlayer by a frame when paused so changes show immediately in the preview.
+     */
+    fun updateLiveEffectParam(
+        effectId: String,
+        instanceId: String,
+        params: Map<String, Float>,
+    ) {
+        if (isReleased) return
+        val pkg = installedEffects[effectId] ?: return
+        val packed = EffectChainBuilder.packParams(pkg.manifest, params)
+        val ref = liveEffectParams.getOrPut(instanceId) { AtomicReference(packed) }
+        ref.set(packed)
+
+        if (!_isPlaying.value) {
+            runOnMain {
+                val activeVideo = findActiveVideoClip(_playheadMs.value) ?: return@runOnMain
+                if (activeVideo.clip.effects.any { it.id == instanceId && it.enabled }) {
+                    val player = primaryPlayer ?: return@runOnMain
+                    if (activeVideoKey == clipKey(activeVideo)) {
+                        val offsetMs =
+                            (activeVideo.sourcePosMs - activeVideo.clip.sourceInMs.toLong())
+                                .coerceAtLeast(0L)
+                        player.setSeekParameters(SeekParameters.EXACT)
+                        player.seekTo(offsetMs)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun refreshInstalledEffectsLocked() {
+        val repo = effectsRepository ?: return
+        val loaded = repo.listInstalledPackages().associateBy { it.manifest.id }
+        installedEffects = loaded
+
+        // Keep live AtomicReference map synchronized with clip parameters
+        val current = snapshot ?: return
+        for (track in current.tracks) {
+            if (track.kind != FfiTrackKind.VIDEO) continue
+            for (clip in track.clips) {
+                for (inst in clip.effects) {
+                    val pkg = loaded[inst.effectId] ?: continue
+                    val packed = EffectChainBuilder.packParams(pkg.manifest, inst.params)
+                    liveEffectParams.getOrPut(inst.id) { AtomicReference(packed) }.set(packed)
                 }
             }
         }
@@ -450,8 +550,11 @@ class TimelinePlaybackController(
             ((playheadMs - start) * safeSpeed.toDouble()).roundToLong()
     }
 
-    private fun clipKey(ref: ActiveClipRef): String =
-        "${ref.clip.id}:${ref.mediaPath}:${ref.clip.sourceInMs}:${ref.clip.sourceOutMs}"
+    private fun clipKey(ref: ActiveClipRef): String {
+        val versions = installedEffects.mapValues { it.value.manifest.version }
+        val fxSig = EffectChainBuilder.clipEffectSignature(ref.clip, ref.nextClipOnTrack, versions)
+        return "${ref.clip.id}:${ref.mediaPath}:${ref.clip.sourceInMs}:${ref.clip.sourceOutMs}:$fxSig"
+    }
 
     private fun findActiveVideoClip(timeMs: Long): ActiveClipRef? {
         val current = snapshot ?: return null
@@ -459,7 +562,8 @@ class TimelinePlaybackController(
 
         for (track in current.tracks) {
             if (track.kind != FfiTrackKind.VIDEO) continue
-            for (clip in track.clips) {
+            val sorted = track.clips.sortedBy { it.timelineStartMs }
+            for ((idx, clip) in sorted.withIndex()) {
                 val start = clip.timelineStartMs.toLong()
                 val end = start + clip.timelineDurationMs.toLong()
                 if (timeMs in start until end) {
@@ -469,6 +573,7 @@ class TimelinePlaybackController(
                         return ActiveClipRef(
                             track = track,
                             clip = clip,
+                            nextClipOnTrack = sorted.getOrNull(idx + 1),
                             asset = asset,
                             sourcePosMs = sourcePosMs,
                             timelineEndMs = end,
@@ -485,15 +590,18 @@ class TimelinePlaybackController(
         val current = snapshot ?: return null
         val assetsById = current.assets.associateBy { it.id }
         var bestClip: FfiTimelineClip? = null
+        var bestNextClip: FfiTimelineClip? = null
         var bestTrack: FfiTrack? = null
 
         for (track in current.tracks) {
             if (track.kind != FfiTrackKind.VIDEO) continue
-            for (clip in track.clips) {
+            val sorted = track.clips.sortedBy { it.timelineStartMs }
+            for ((idx, clip) in sorted.withIndex()) {
                 val start = clip.timelineStartMs.toLong()
                 if (start >= afterTimeMs) {
                     if (bestClip == null || start < bestClip.timelineStartMs.toLong()) {
                         bestClip = clip
+                        bestNextClip = sorted.getOrNull(idx + 1)
                         bestTrack = track
                     }
                 }
@@ -505,6 +613,7 @@ class TimelinePlaybackController(
         return ActiveClipRef(
             track = track,
             clip = clip,
+            nextClipOnTrack = bestNextClip,
             asset = asset,
             sourcePosMs = clip.sourceInMs.toLong(),
             timelineEndMs = clip.timelineStartMs.toLong() + clip.timelineDurationMs.toLong(),
@@ -530,6 +639,7 @@ class TimelinePlaybackController(
                             ActiveClipRef(
                                 track = track,
                                 clip = clip,
+                                nextClipOnTrack = null,
                                 asset = asset,
                                 sourcePosMs = sourcePosMs,
                                 timelineEndMs = end,
@@ -669,6 +779,7 @@ class TimelinePlaybackController(
             activeVideoKey = key
             _videoSurfaceReady.value = false
             player.setSeekParameters(SeekParameters.DEFAULT)
+            player.setVideoEffects(emptyList())
             val item = MediaItem.fromUri(Uri.fromFile(File(ready.filePath)))
             player.setMediaItem(item)
             player.playbackParameters = PlaybackParameters(1.0f)
@@ -803,8 +914,15 @@ class TimelinePlaybackController(
             sourceInMs = activeVideo.clip.sourceInMs.toLong(),
             sourceOutMs = activeVideo.clip.sourceOutMs.toLong(),
         )
+        val clipEffects = EffectChainBuilder.buildClipEffects(
+            clip = activeVideo.clip,
+            nextClipOnTrack = activeVideo.nextClipOnTrack,
+            installedPackages = installedEffects,
+            liveParamsOverride = liveEffectParams,
+        )
         runCatching {
             player.setSeekParameters(seekParameters)
+            player.setVideoEffects(clipEffects)
             player.setMediaItem(item)
             player.playbackParameters = PlaybackParameters(speed)
             player.volume = if (muted) 0f else 1f
@@ -830,6 +948,13 @@ class TimelinePlaybackController(
             standby.pause()
             standby.setVideoSurface(null)
             standby.setSeekParameters(SeekParameters.DEFAULT)
+            val clipEffects = EffectChainBuilder.buildClipEffects(
+                clip = next.clip,
+                nextClipOnTrack = next.nextClipOnTrack,
+                installedPackages = installedEffects,
+                liveParamsOverride = liveEffectParams,
+            )
+            standby.setVideoEffects(clipEffects)
             val item = buildClippedMediaItem(
                 path = next.mediaPath,
                 sourceInMs = next.clip.sourceInMs.toLong(),

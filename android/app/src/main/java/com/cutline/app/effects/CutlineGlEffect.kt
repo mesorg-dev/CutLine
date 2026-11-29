@@ -1,0 +1,331 @@
+package com.cutline.app.effects
+
+import android.content.Context
+import android.opengl.GLES20
+import androidx.annotation.OptIn
+import androidx.media3.common.Effect
+import androidx.media3.common.VideoFrameProcessingException
+import androidx.media3.common.util.GlProgram
+import androidx.media3.common.util.GlUtil
+import androidx.media3.common.util.Size
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.effect.BaseGlShaderProgram
+import androidx.media3.effect.GlEffect
+import androidx.media3.effect.GlShaderProgram
+import com.cutline.app.logging.CutlineLogger
+import uniffi.cutline_ffi.FfiEffectManifest
+import uniffi.cutline_ffi.FfiTimelineClip
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.abs
+
+/**
+ * Media3 [GlEffect] executing a downloaded OpenGL ES 3.0 fragment shader (`shader.glsl`).
+ *
+ * Reads live parameters from [paramsRef] on every frame so UI slider drags update the
+ * hardware preview in real time without rebuilding the GL pipeline.
+ * If shader compilation fails on any GPU, it logs the GLSL error and safely passes frames through.
+ */
+@OptIn(UnstableApi::class)
+class CutlineGlEffect(
+    private val effectId: String,
+    private val shaderGlsl: String,
+    private val paramsRef: AtomicReference<FloatArray>,
+    private val clipDurationSec: Float,
+    private val isTransition: Boolean = false,
+    private val transitionWindowStartSec: Float = 0f,
+    private val transitionDurationSec: Float = 0f,
+    private val isOutgoingTransition: Boolean = false,
+) : GlEffect {
+
+    override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram {
+        return CutlineGlShaderProgram(
+            useHdr = useHdr,
+            effectId = effectId,
+            shaderGlsl = shaderGlsl,
+            paramsRef = paramsRef,
+            clipDurationSec = clipDurationSec.coerceAtLeast(0.01f),
+            isTransition = isTransition,
+            transitionWindowStartSec = transitionWindowStartSec.coerceAtLeast(0f),
+            transitionDurationSec = transitionDurationSec.coerceAtLeast(0.01f),
+            isOutgoingTransition = isOutgoingTransition,
+        )
+    }
+
+    override fun isNoOp(inputWidth: Int, inputHeight: Int): Boolean = false
+}
+
+@OptIn(UnstableApi::class)
+private class CutlineGlShaderProgram(
+    useHdr: Boolean,
+    private val effectId: String,
+    private val shaderGlsl: String,
+    private val paramsRef: AtomicReference<FloatArray>,
+    private val clipDurationSec: Float,
+    private val isTransition: Boolean,
+    private val transitionWindowStartSec: Float,
+    private val transitionDurationSec: Float,
+    private val isOutgoingTransition: Boolean,
+) : BaseGlShaderProgram(useHdr, 1) {
+
+    private var mainProgram: GlProgram? = null
+    private var passthroughProgram: GlProgram? = null
+    private var compileAttempted = false
+    private var currentWidth = 1
+    private var currentHeight = 1
+
+    override fun configure(inputWidth: Int, inputHeight: Int): Size {
+        currentWidth = inputWidth.coerceAtLeast(1)
+        currentHeight = inputHeight.coerceAtLeast(1)
+        if (!compileAttempted) {
+            compileAttempted = true
+            passthroughProgram = runCatching {
+                GlProgram(VERTEX_SHADER_ES3, PASSTHROUGH_FRAGMENT_ES3)
+            }.onFailure { err ->
+                CutlineLogger.e("CutlineGlEffect", "Passthrough shader compile failed", err)
+            }.getOrNull()
+
+            mainProgram = runCatching {
+                GlProgram(VERTEX_SHADER_ES3, shaderGlsl)
+            }.onFailure { err ->
+                CutlineLogger.e(
+                    "CutlineGlEffect",
+                    "GLSL compile failed for '$effectId'; using pass-through",
+                    err,
+                )
+            }.getOrNull()
+        }
+        return Size(currentWidth, currentHeight)
+    }
+
+    override fun drawFrame(inputTexId: Int, presentationTimeUs: Long) {
+        val tSec = (presentationTimeUs.coerceAtLeast(0L) / 1_000_000.0).toFloat()
+        val windowEndSec = transitionWindowStartSec + transitionDurationSec
+        val withinTransitionWindow = !isTransition ||
+            (tSec >= transitionWindowStartSec - 0.001f && tSec <= windowEndSec + 0.001f)
+
+        val customProgram = if (withinTransitionWindow) mainProgram else null
+        val program = customProgram ?: passthroughProgram
+        if (program == null) {
+            return
+        }
+
+        try {
+            program.use()
+            program.setSamplerTexIdUniform("uTexSampler", inputTexId, 0)
+            program.setBufferAttribute(
+                "aFramePosition",
+                GlUtil.getNormalizedCoordinateBounds(),
+                GlUtil.HOMOGENEOUS_COORDINATE_VECTOR_SIZE,
+            )
+
+            if (customProgram != null) {
+                val progress = if (isTransition) {
+                    ((tSec - transitionWindowStartSec) / transitionDurationSec).coerceIn(0f, 1f)
+                } else {
+                    (tSec / clipDurationSec).coerceIn(0f, 1f)
+                }
+                val params = paramsRef.get()
+                customProgram.setFloatsUniformIfPresent("uTimeSec", floatArrayOf(tSec))
+                customProgram.setFloatsUniformIfPresent("uDurationSec", floatArrayOf(clipDurationSec))
+                customProgram.setFloatsUniformIfPresent("uProgress", floatArrayOf(progress))
+                customProgram.setFloatsUniformIfPresent(
+                    "uIsOutgoing",
+                    floatArrayOf(if (isOutgoingTransition) 1f else 0f),
+                )
+                customProgram.setFloatsUniformIfPresent(
+                    "uResolution",
+                    floatArrayOf(currentWidth.toFloat(), currentHeight.toFloat()),
+                )
+                for (idx in 0 until MAX_PARAMS) {
+                    val v = params.getOrElse(idx) { 0f }
+                    val safeV = if (v.isFinite()) v else 0f
+                    customProgram.setFloatsUniformIfPresent("uParam$idx", floatArrayOf(safeV))
+                }
+            }
+
+            program.bindAttributesAndUniforms()
+            GLES20.glClearColor(0f, 0f, 0f, 1f)
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+            GlUtil.checkGlError()
+        } catch (e: Exception) {
+            CutlineLogger.e("CutlineGlEffect", "drawFrame error for '$effectId'", e)
+            throw VideoFrameProcessingException.from(e)
+        }
+    }
+
+    override fun release() {
+        super.release()
+        runCatching { mainProgram?.delete() }
+        runCatching { passthroughProgram?.delete() }
+        mainProgram = null
+        passthroughProgram = null
+    }
+
+    private companion object {
+        const val MAX_PARAMS = 8
+
+        const val VERTEX_SHADER_ES3 = """#version 300 es
+in vec4 aFramePosition;
+out vec2 vTexSamplingCoord;
+void main() {
+    gl_Position = aFramePosition;
+    vTexSamplingCoord = aFramePosition.xy * 0.5 + 0.5;
+}
+"""
+
+        const val PASSTHROUGH_FRAGMENT_ES3 = """#version 300 es
+precision mediump float;
+in vec2 vTexSamplingCoord;
+out vec4 outColor;
+uniform sampler2D uTexSampler;
+void main() {
+    outColor = texture(uTexSampler, clamp(vTexSamplingCoord, 0.0, 1.0));
+}
+"""
+    }
+}
+
+/**
+ * Shared helper building the ordered Media3 GPU [Effect] list for any clip,
+ * ensuring identical rendering across live ExoPlayer preview, Work Area prerender, and final export.
+ */
+object EffectChainBuilder {
+
+    const val ADJACENT_CUT_TOLERANCE_MS: Long = 60L
+
+    @OptIn(UnstableApi::class)
+    fun buildClipEffects(
+        clip: FfiTimelineClip,
+        nextClipOnTrack: FfiTimelineClip?,
+        installedPackages: Map<String, InstalledEffectPackage>,
+        liveParamsOverride: Map<String, AtomicReference<FloatArray>> = emptyMap(),
+        segmentSourceOffsetMs: Long = 0L,
+        segmentSourceDurationMs: Long? = null,
+    ): List<Effect> {
+        val effects = mutableListOf<Effect>()
+        val rawSpeed = clip.speed
+        val speed = if (rawSpeed.isFinite()) rawSpeed.coerceIn(0.25f, 4.0f) else 1.0f
+        val fullClipSourceSpanMs = (clip.sourceOutMs.toLong() - clip.sourceInMs.toLong()).coerceAtLeast(1L)
+        val segSpanMs = (segmentSourceDurationMs ?: fullClipSourceSpanMs).coerceAtLeast(1L)
+        val clipDurationSec = segSpanMs / 1000f
+
+        // 1. Incoming transition on the start of this clip
+        clip.transitionIn?.let { tr ->
+            val pkg = installedPackages[tr.transitionId]
+            if (pkg != null) {
+                val transSourceDurSec = (tr.durationMs.toFloat() * speed) / 1000f
+                val segStartSec = segmentSourceOffsetMs / 1000f
+                if (segStartSec < transSourceDurSec) {
+                    val windowStartInSeg = -segStartSec
+                    val paramsRef = AtomicReference(packParams(pkg.manifest, tr.params))
+                    effects.add(
+                        CutlineGlEffect(
+                            effectId = tr.transitionId,
+                            shaderGlsl = pkg.glslSource,
+                            paramsRef = paramsRef,
+                            clipDurationSec = clipDurationSec,
+                            isTransition = true,
+                            transitionWindowStartSec = windowStartInSeg,
+                            transitionDurationSec = transSourceDurSec,
+                            isOutgoingTransition = false,
+                        ),
+                    )
+                }
+            }
+        }
+
+        // 2. Enabled color/stylization effects in stack order
+        for (inst in clip.effects) {
+            if (!inst.enabled) continue
+            val pkg = installedPackages[inst.effectId] ?: continue
+            val paramsRef = liveParamsOverride[inst.id]
+                ?: AtomicReference(packParams(pkg.manifest, inst.params))
+            effects.add(
+                CutlineGlEffect(
+                    effectId = inst.effectId,
+                    shaderGlsl = pkg.glslSource,
+                    paramsRef = paramsRef,
+                    clipDurationSec = clipDurationSec,
+                    isTransition = false,
+                ),
+            )
+        }
+
+        // 3. Mirror outgoing transition pulse at the end of clip A when adjacent clip B has transitionIn
+        val nextTr = nextClipOnTrack?.transitionIn
+        if (nextClipOnTrack != null && nextTr != null) {
+            val clipEndMs = clip.timelineStartMs.toLong() + clip.timelineDurationMs.toLong()
+            val gapMs = abs(nextClipOnTrack.timelineStartMs.toLong() - clipEndMs)
+            if (gapMs <= ADJACENT_CUT_TOLERANCE_MS) {
+                val pkg = installedPackages[nextTr.transitionId]
+                if (pkg != null) {
+                    val transSourceDurSec = ((nextTr.durationMs.toFloat() * speed) / 1000f)
+                        .coerceAtMost((fullClipSourceSpanMs / 2f) / 1000f)
+                    val fullStartSec = (fullClipSourceSpanMs / 1000f) - transSourceDurSec
+                    val segStartSec = segmentSourceOffsetMs / 1000f
+                    val segEndSec = segStartSec + clipDurationSec
+                    if (segEndSec > fullStartSec && transSourceDurSec > 0.01f) {
+                        val paramsRef = AtomicReference(packParams(pkg.manifest, nextTr.params))
+                        effects.add(
+                            CutlineGlEffect(
+                                effectId = "${nextTr.transitionId}:outgoing",
+                                shaderGlsl = pkg.glslSource,
+                                paramsRef = paramsRef,
+                                clipDurationSec = clipDurationSec,
+                                isTransition = true,
+                                transitionWindowStartSec = fullStartSec - segStartSec,
+                                transitionDurationSec = transSourceDurSec,
+                                isOutgoingTransition = true,
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+
+        return effects
+    }
+
+    fun packParams(manifest: FfiEffectManifest, overrides: Map<String, Float>): FloatArray {
+        val arr = FloatArray(8)
+        manifest.params.forEachIndexed { idx, spec ->
+            if (idx < 8) {
+                val raw = overrides[spec.key] ?: spec.defaultValue
+                val safe = if (raw.isFinite()) raw.coerceIn(spec.minValue, spec.maxValue) else spec.defaultValue
+                arr[idx] = safe
+            }
+        }
+        return arr
+    }
+
+    fun clipEffectSignature(
+        clip: FfiTimelineClip,
+        nextClipOnTrack: FfiTimelineClip?,
+        installedPackageVersions: Map<String, String>,
+    ): String {
+        val fxSig = clip.effects.joinToString(",") { inst ->
+            val ver = installedPackageVersions[inst.effectId] ?: "missing"
+            "${inst.id}:${inst.effectId}:${inst.enabled}:$ver"
+        }
+        val trInSig = clip.transitionIn?.let { tr ->
+            val ver = installedPackageVersions[tr.transitionId] ?: "missing"
+            val p = tr.params.entries.sortedBy { it.key }.joinToString(",") { "${it.key}=${it.value}" }
+            "${tr.transitionId}:${tr.durationMs}:$ver:$p"
+        } ?: "none"
+        val outSig = nextClipOnTrack?.let { next ->
+            val clipEnd = clip.timelineStartMs.toLong() + clip.timelineDurationMs.toLong()
+            val gap = abs(next.timelineStartMs.toLong() - clipEnd)
+            if (gap <= ADJACENT_CUT_TOLERANCE_MS) {
+                next.transitionIn?.let { tr ->
+                    val ver = installedPackageVersions[tr.transitionId] ?: "missing"
+                    val p = tr.params.entries.sortedBy { it.key }.joinToString(",") { "${it.key}=${it.value}" }
+                    "${tr.transitionId}:${tr.durationMs}:$ver:$p"
+                }
+            } else {
+                null
+            }
+        } ?: "none"
+        return "$fxSig|$trInSig|$outSig"
+    }
+}

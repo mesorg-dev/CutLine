@@ -7,6 +7,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
@@ -133,6 +134,7 @@ fun TimelineView(
     ) -> FfiEditFeedback?,
     onEndGesture: () -> Unit,
     onCancelGesture: () -> Unit,
+    onOpenClipTransition: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
@@ -674,6 +676,43 @@ fun TimelineView(
                                                     )
                                                 }
 
+                                                if (clip.transitionIn != null && track.kind == FfiTrackKind.VIDEO && rawLeftPx in -24f..(viewportWidthPx + 24f)) {
+                                                    val diamondSizeDp = 18.dp
+                                                    val diamondHalfPx = with(density) { (diamondSizeDp / 2).toPx() }
+                                                    val badgeLeftPx = (rawLeftPx - diamondHalfPx)
+                                                        .coerceIn(0f, (viewportWidthPx - diamondHalfPx * 2f).coerceAtLeast(0f))
+                                                    Box(
+                                                        contentAlignment = Alignment.Center,
+                                                        modifier = Modifier
+                                                            .offset {
+                                                                IntOffset(
+                                                                    badgeLeftPx.roundToInt(),
+                                                                    with(density) { 4.dp.roundToPx() },
+                                                                )
+                                                            }
+                                                            .size(diamondSizeDp)
+                                                            .zIndex(6f)
+                                                            .clickable {
+                                                                onSelectClip(clip.id)
+                                                                onOpenClipTransition(clip.id)
+                                                            },
+                                                    ) {
+                                                        Canvas(modifier = Modifier.fillMaxSize()) {
+                                                            val r = size.minDimension * 0.45f
+                                                            val cx = size.width / 2f
+                                                            val cy = size.height / 2f
+                                                            val path = Path().apply {
+                                                                moveTo(cx, cy - r)
+                                                                lineTo(cx + r, cy)
+                                                                lineTo(cx, cy + r)
+                                                                lineTo(cx - r, cy)
+                                                                close()
+                                                            }
+                                                            drawPath(path = path, color = Color(0xFFFFB74D))
+                                                        }
+                                                    }
+                                                }
+
                                                 if (isSelected) {
                                                     // Flush inward trim handles with 0px gap inside [rawLeftPx .. rawRightPx].
                                                     val handleHalfTouch = handleTouchPx / 2f
@@ -1092,6 +1131,15 @@ private fun TimelineClipBody(
                         text = String.format(Locale.US, "%.2gx", clip.speed),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                if (clip.effects.isNotEmpty()) {
+                    val enabledFx = clip.effects.count { it.enabled }
+                    val fxLabel = if (clip.effects.size == 1) "FX" else "FX $enabledFx"
+                    Text(
+                        text = fxLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (enabledFx > 0) Color(0xFF7EC898) else MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
