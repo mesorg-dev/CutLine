@@ -4,10 +4,10 @@ use uuid::Uuid;
 
 use crate::error::CoreError;
 use crate::models::{
-    MediaAsset, MediaKind, Project, TimelineClip, Track, TrackKind, MAX_CLIP_SPEED,
-    MAX_EDIT_CLIP_SPEED, MIN_CLIP_SPEED, MIN_EDIT_CLIP_SPEED,
+    ClipSegment, MediaAsset, MediaKind, Project, ProxyConfig, TimelineClip, Track, TrackKind,
+    WorkArea, MAX_CLIP_SPEED, MAX_EDIT_CLIP_SPEED, MIN_CLIP_SPEED, MIN_EDIT_CLIP_SPEED,
 };
-use crate::project::now_epoch_ms;
+use crate::project::{now_epoch_ms, validate_proxy_config};
 
 pub const MAX_HISTORY_STEPS: usize = 50;
 
@@ -704,6 +704,131 @@ pub fn set_clip_speed(project: &mut Project, clip_id: &str, speed: f32) -> Resul
         prev_end = next.timeline_end_ms();
     }
 
+    project.meta.updated_at_ms = now_epoch_ms();
+    Ok(())
+}
+
+/// Sets the timeline pre-render / loop work area after validating `end_ms > start_ms`.
+pub fn set_work_area(project: &mut Project, start_ms: u64, end_ms: u64) -> Result<(), CoreError> {
+    if end_ms <= start_ms {
+        return Err(CoreError::InvalidWorkArea { start_ms, end_ms });
+    }
+    project.work_area = Some(WorkArea { start_ms, end_ms });
+    project.meta.updated_at_ms = now_epoch_ms();
+    Ok(())
+}
+
+/// Clears the timeline work area selection.
+pub fn clear_work_area(project: &mut Project) {
+    project.work_area = None;
+    project.meta.updated_at_ms = now_epoch_ms();
+}
+
+/// Creates and stores a named sub-clip segment carved from an imported asset.
+pub fn add_segment(
+    project: &mut Project,
+    asset_id: &str,
+    name: &str,
+    source_in_ms: u64,
+    source_out_ms: u64,
+) -> Result<String, CoreError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidSegmentName);
+    }
+
+    let asset = project
+        .assets
+        .iter()
+        .find(|a| a.id == asset_id)
+        .ok_or_else(|| CoreError::AssetNotFound(asset_id.to_string()))?;
+
+    if source_out_ms <= source_in_ms || source_out_ms > asset.duration_ms {
+        return Err(CoreError::InvalidSourceRange {
+            source_in_ms,
+            source_out_ms,
+            asset_duration_ms: asset.duration_ms,
+        });
+    }
+
+    let id = Uuid::new_v4().to_string();
+    project.segments.push(ClipSegment {
+        id: id.clone(),
+        asset_id: asset_id.to_string(),
+        name: trimmed.to_string(),
+        source_in_ms,
+        source_out_ms,
+    });
+    project.meta.updated_at_ms = now_epoch_ms();
+    Ok(id)
+}
+
+/// Removes a saved clip segment by ID.
+pub fn delete_segment(project: &mut Project, segment_id: &str) -> Result<(), CoreError> {
+    let idx = project
+        .segments
+        .iter()
+        .position(|s| s.id == segment_id)
+        .ok_or_else(|| CoreError::SegmentNotFound(segment_id.to_string()))?;
+    project.segments.remove(idx);
+    project.meta.updated_at_ms = now_epoch_ms();
+    Ok(())
+}
+
+/// Places a saved [`ClipSegment`] onto `track_id` near `start_ms` in the nearest non-overlapping slot.
+pub fn add_segment_to_timeline(
+    project: &mut Project,
+    segment_id: &str,
+    track_id: &str,
+    start_ms: u64,
+) -> Result<String, CoreError> {
+    let seg = project
+        .segments
+        .iter()
+        .find(|s| s.id == segment_id)
+        .cloned()
+        .ok_or_else(|| CoreError::SegmentNotFound(segment_id.to_string()))?;
+
+    let track = project
+        .tracks
+        .iter()
+        .find(|t| t.id == track_id)
+        .ok_or_else(|| CoreError::TrackNotFound(track_id.to_string()))?;
+
+    let seg_dur = seg.source_out_ms.saturating_sub(seg.source_in_ms).max(1);
+    let placement_ms = find_nearest_non_overlapping_start(&track.clips, start_ms, seg_dur);
+
+    add_clip_to_track(
+        project,
+        track_id,
+        &seg.asset_id,
+        Some(placement_ms),
+        seg.source_in_ms,
+        seg.source_out_ms,
+        1.0,
+    )
+}
+
+/// Updates the generated proxy file path on a media asset.
+pub fn set_asset_proxy_path(
+    project: &mut Project,
+    asset_id: &str,
+    proxy_path: Option<String>,
+) -> Result<(), CoreError> {
+    let asset = project
+        .assets
+        .iter_mut()
+        .find(|a| a.id == asset_id)
+        .ok_or_else(|| CoreError::AssetNotFound(asset_id.to_string()))?;
+    asset.proxy_path = proxy_path;
+    project.meta.updated_at_ms = now_epoch_ms();
+    Ok(())
+}
+
+/// Validates and updates the project's proxy configuration.
+pub fn update_proxy_config(project: &mut Project, proxy: ProxyConfig) -> Result<(), CoreError> {
+    validate_proxy_config(&proxy)?;
+    project.meta.proxy = proxy;
     project.meta.updated_at_ms = now_epoch_ms();
     Ok(())
 }

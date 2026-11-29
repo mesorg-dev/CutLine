@@ -61,6 +61,15 @@ pub enum CoreError {
     #[error("Split timestamp {split_at_ms}ms must fall strictly inside the clip")]
     InvalidSplitPoint { split_at_ms: u64 },
 
+    #[error("Work area end ({end_ms}ms) must be greater than start ({start_ms}ms)")]
+    InvalidWorkArea { start_ms: u64, end_ms: u64 },
+
+    #[error("Clip segment not found: {0}")]
+    SegmentNotFound(String),
+
+    #[error("Segment name must not be empty")]
+    InvalidSegmentName,
+
     #[error("Serialization error: {0}")]
     Serialization(String),
 }

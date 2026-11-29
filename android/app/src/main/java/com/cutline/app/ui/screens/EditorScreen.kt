@@ -22,18 +22,17 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.Redo
 import androidx.compose.material.icons.automirrored.outlined.Undo
-import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Audiotrack
+import androidx.compose.material.icons.outlined.Bolt
+import androidx.compose.material.icons.outlined.CheckCircleOutline
 import androidx.compose.material.icons.outlined.ChevronLeft
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Close
@@ -42,7 +41,9 @@ import androidx.compose.material.icons.outlined.ContentCut
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.FilterCenterFocus
 import androidx.compose.material.icons.outlined.GraphicEq
+import androidx.compose.material.icons.outlined.HighQuality
 import androidx.compose.material.icons.outlined.Layers
+import androidx.compose.material.icons.outlined.MovieFilter
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Speed
@@ -89,19 +90,21 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.cutline.app.data.ProjectRepository
 import com.cutline.app.media.MediaImporter
+import com.cutline.app.media.PrerenderState
+import com.cutline.app.media.ProxyGenerator
 import com.cutline.app.media.ThumbnailCache
+import com.cutline.app.media.WorkAreaPrerenderer
 import com.cutline.app.playback.TimelinePlaybackController
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import uniffi.cutline_ffi.EditorSession
 import uniffi.cutline_ffi.FfiBeatFocus
 import uniffi.cutline_ffi.FfiException
 import uniffi.cutline_ffi.FfiMediaKind
 import uniffi.cutline_ffi.FfiTimelineClip
-import uniffi.cutline_ffi.FfiTimelineSnapshot
 import uniffi.cutline_ffi.FfiTrackKind
 import java.util.Locale
+import kotlin.math.abs
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -127,44 +130,30 @@ fun EditorScreen(
 
     val mediaImporter = remember(context) { MediaImporter(context.applicationContext) }
     val thumbnailCache = remember { ThumbnailCache() }
-    val playbackController = remember(session) { TimelinePlaybackController(scope) }
+    val playbackController = remember(session) {
+        TimelinePlaybackController(context.applicationContext, scope)
+    }
+    val prerenderer = remember(session, projectId) {
+        WorkAreaPrerenderer(context.applicationContext, scope, projectId)
+    }
 
     var snapshot by remember(session) { mutableStateOf(session.getSnapshot()) }
     var selectedClipId by remember { mutableStateOf<String?>(null) }
     var snapEnabled by remember { mutableStateOf(true) }
+    var useProxies by remember(session) { mutableStateOf(snapshot.meta.proxy.enabled) }
     var beatFocus by remember { mutableStateOf(FfiBeatFocus.BASS) }
 
     var isImporting by remember { mutableStateOf(false) }
+    var importToTimeline by remember { mutableStateOf(true) }
     var isAnalyzingBeats by remember { mutableStateOf(false) }
     var beatError by remember { mutableStateOf<String?>(null) }
 
     var showBeatSheet by remember { mutableStateOf(false) }
     var showExportSheet by remember { mutableStateOf(false) }
+    var showSlicerSheet by remember { mutableStateOf(false) }
+    var showProxySheet by remember { mutableStateOf(false) }
     var showSpeedDialog by remember { mutableStateOf(false) }
     var showTrackMenu by remember { mutableStateOf(false) }
-
-    val playheadMs by playbackController.playheadMs.collectAsState()
-    val isPlaying by playbackController.isPlaying.collectAsState()
-    val previewBitmap by playbackController.previewBitmap.collectAsState()
-    val hasActiveVideo by playbackController.hasActiveVideo.collectAsState()
-    val videoSurfaceReady by playbackController.videoSurfaceReady.collectAsState()
-
-    LaunchedEffect(snapshot) {
-        playbackController.updateSnapshot(snapshot)
-        if (selectedClipId != null &&
-            snapshot.tracks.none { track -> track.clips.any { it.id == selectedClipId } }
-        ) {
-            selectedClipId = null
-        }
-    }
-
-    DisposableEffect(session) {
-        onDispose {
-            playbackController.release()
-            thumbnailCache.clear()
-            session.close()
-        }
-    }
 
     fun autosaveAsync() {
         val jsonResult = runCatching { session.exportJson() }
@@ -182,6 +171,60 @@ fun EditorScreen(
         }
     }
 
+    val proxyGenerator = remember(session, projectId) {
+        ProxyGenerator(
+            context = context.applicationContext,
+            scope = scope,
+            projectId = projectId,
+            onProxyReady = { assetId, proxyPath ->
+                runCatching {
+                    session.setAssetProxyPath(assetId, proxyPath)
+                    refreshSnapshot(saveAfter = true)
+                }
+            },
+        )
+    }
+
+    val playheadMs by playbackController.playheadMs.collectAsState()
+    val isPlaying by playbackController.isPlaying.collectAsState()
+    val previewBitmap by playbackController.previewBitmap.collectAsState()
+    val hasActiveVideo by playbackController.hasActiveVideo.collectAsState()
+    val videoSurfaceReady by playbackController.videoSurfaceReady.collectAsState()
+    val prerenderState by prerenderer.state.collectAsState()
+    val proxyStatuses by proxyGenerator.statuses.collectAsState()
+
+    LaunchedEffect(snapshot, useProxies, prerenderState) {
+        prerenderer.invalidateIfNeeded(snapshot.timelineRevision, snapshot.workArea)
+        val ready = (prerenderState as? PrerenderState.Ready)?.takeIf {
+            it.revision == snapshot.timelineRevision &&
+                snapshot.workArea != null &&
+                it.startMs == snapshot.workArea!!.startMs.toLong() &&
+                it.endMs == snapshot.workArea!!.endMs.toLong()
+        }
+        playbackController.updatePlaybackContext(
+            nextSnapshot = snapshot,
+            proxiesEnabled = useProxies,
+            readyPrerender = ready,
+        )
+        proxyGenerator.syncInitialAssets(snapshot.assets)
+
+        if (selectedClipId != null &&
+            snapshot.tracks.none { track -> track.clips.any { it.id == selectedClipId } }
+        ) {
+            selectedClipId = null
+        }
+    }
+
+    DisposableEffect(session) {
+        onDispose {
+            playbackController.release()
+            prerenderer.release()
+            proxyGenerator.release()
+            thumbnailCache.clear()
+            session.close()
+        }
+    }
+
     fun showError(err: Throwable) {
         val msg = when (err) {
             is FfiException.Validation -> err.reason
@@ -196,6 +239,7 @@ fun EditorScreen(
 
     fun handleBackWithAutosave() {
         playbackController.pause()
+        prerenderer.cancel()
         runCatching {
             val json = session.exportJson()
             repository.saveProjectJson(projectId, json)
@@ -207,7 +251,7 @@ fun EditorScreen(
         handleBackWithAutosave()
     }
 
-    fun importUri(uri: Uri, kind: FfiMediaKind) {
+    fun importUri(uri: Uri, kind: FfiMediaKind, placeOnTimeline: Boolean) {
         playbackController.pause()
         scope.launch {
             isImporting = true
@@ -229,28 +273,33 @@ fun EditorScreen(
                             fps = media.fps,
                             waveformPeaks = media.waveformPeaks,
                         )
-                        val targetKind = if (media.kind == FfiMediaKind.VIDEO) {
-                            FfiTrackKind.VIDEO
-                        } else {
-                            FfiTrackKind.AUDIO
+
+                        if (placeOnTimeline) {
+                            val targetKind = if (media.kind == FfiMediaKind.VIDEO) {
+                                FfiTrackKind.VIDEO
+                            } else {
+                                FfiTrackKind.AUDIO
+                            }
+                            val currentSnap = session.getSnapshot()
+                            val targetTrackId = currentSnap.tracks
+                                .firstOrNull { it.kind == targetKind }
+                                ?.id
+                                ?: session.addTrack(targetKind)
+
+                            val clipId = session.addClip(
+                                trackId = targetTrackId,
+                                assetId = assetId,
+                                requestedStartMs = null,
+                                sourceInMs = 0uL,
+                                sourceOutMs = media.durationMs,
+                                speed = 1.0f,
+                            )
+                            selectedClipId = clipId
                         }
-                        val currentSnap = session.getSnapshot()
-                        val targetTrackId = currentSnap.tracks
-                            .firstOrNull { it.kind == targetKind }
-                            ?.id
-                            ?: session.addTrack(targetKind)
 
-                        val clipId = session.addClip(
-                            trackId = targetTrackId,
-                            assetId = assetId,
-                            requestedStartMs = null,
-                            sourceInMs = 0uL,
-                            sourceOutMs = media.durationMs,
-                            speed = 1.0f,
-                        )
-
+                        val snapAfterAdd = session.getSnapshot()
                         val analysis = media.audioAnalysis
-                        if (analysis != null && currentSnap.activeBeats.isEmpty()) {
+                        if (analysis != null && snapAfterAdd.activeBeats.isEmpty()) {
                             session.setBeatAnalysis(
                                 sourceAssetId = assetId,
                                 estimatedBpm = analysis.estimatedBpm,
@@ -258,8 +307,13 @@ fun EditorScreen(
                             )
                         }
 
-                        selectedClipId = clipId
                         refreshSnapshot(saveAfter = true)
+
+                        if (media.kind == FfiMediaKind.VIDEO && snapAfterAdd.meta.proxy.enabled) {
+                            snapAfterAdd.assets.firstOrNull { it.id == assetId }?.let { createdAsset ->
+                                proxyGenerator.enqueue(createdAsset, snapAfterAdd.meta.proxy)
+                            }
+                        }
                     }.onFailure { err ->
                         showError(err)
                     }
@@ -274,7 +328,7 @@ fun EditorScreen(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri != null) {
-            importUri(uri, FfiMediaKind.VIDEO)
+            importUri(uri, FfiMediaKind.VIDEO, placeOnTimeline = importToTimeline)
         }
     }
 
@@ -282,14 +336,17 @@ fun EditorScreen(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri != null) {
-            importUri(uri, FfiMediaKind.AUDIO)
+            importUri(uri, FfiMediaKind.AUDIO, placeOnTimeline = true)
         }
     }
 
     val selectedClip: FfiTimelineClip? = remember(snapshot, selectedClipId) {
-        if (selectedClipId == null) null
-        else snapshot.tracks.firstNotNullOfOrNull { track ->
-            track.clips.firstOrNull { it.id == selectedClipId }
+        if (selectedClipId == null) {
+            null
+        } else {
+            snapshot.tracks.firstNotNullOfOrNull { track ->
+                track.clips.firstOrNull { it.id == selectedClipId }
+            }
         }
     }
 
@@ -304,6 +361,13 @@ fun EditorScreen(
     val audioAssets = remember(snapshot.assets) {
         snapshot.assets.filter { it.kind == FfiMediaKind.AUDIO }
     }
+    val videoAssets = remember(snapshot.assets) {
+        snapshot.assets.filter { it.kind == FfiMediaKind.VIDEO }
+    }
+
+    val isPrerenderReady = prerenderState is PrerenderState.Ready &&
+        (prerenderState as PrerenderState.Ready).revision == snapshot.timelineRevision &&
+        snapshot.workArea != null
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -363,10 +427,16 @@ fun EditorScreen(
                                 contentDescription = "Повторить",
                             )
                         }
+                        IconButton(onClick = { showProxySheet = true }) {
+                            Icon(
+                                imageVector = Icons.Outlined.HighQuality,
+                                contentDescription = "Прокси",
+                            )
+                        }
                         IconButton(onClick = { showBeatSheet = true }) {
                             Icon(
                                 imageVector = Icons.Outlined.GraphicEq,
-                                contentDescription = "Настройки битов",
+                                contentDescription = "Биты",
                             )
                         }
                         TextButton(
@@ -374,7 +444,7 @@ fun EditorScreen(
                                 playbackController.pause()
                                 showExportSheet = true
                             },
-                            contentPadding = PaddingValues(horizontal = 10.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp),
                         ) {
                             Text(
                                 text = "Экспорт",
@@ -399,13 +469,20 @@ fun EditorScreen(
                 canSplit = canSplitAtPlayhead,
                 showTrackMenu = showTrackMenu,
                 onDismissTrackMenu = { showTrackMenu = false },
-                onAddVideo = { videoPicker.launch(arrayOf("video/*")) },
+                onAddVideo = {
+                    importToTimeline = true
+                    videoPicker.launch(arrayOf("video/*"))
+                },
                 onAddAudio = { audioPicker.launch(arrayOf("audio/*")) },
                 onOpenTrackMenu = { showTrackMenu = true },
                 onAddTrack = { kind ->
                     showTrackMenu = false
                     session.addTrack(kind)
                     refreshSnapshot(saveAfter = true)
+                },
+                onOpenSlicer = {
+                    playbackController.pause()
+                    showSlicerSheet = true
                 },
                 onOpenBeats = { showBeatSheet = true },
                 onSplitClip = {
@@ -445,14 +522,14 @@ fun EditorScreen(
                 .fillMaxSize()
                 .padding(innerPadding),
         ) {
-            // 1. Preview Area (~38% height)
+            // 1. Preview Area (~36% height)
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(0.38f)
+                    .weight(0.36f)
                     .background(MaterialTheme.colorScheme.surfaceContainerLowest)
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
             ) {
                 val aspectRatio = (snapshot.meta.width.toFloat() / snapshot.meta.height.toFloat().coerceAtLeast(1f))
                     .coerceIn(0.25f, 4.0f)
@@ -517,27 +594,71 @@ fun EditorScreen(
                 }
             }
 
-            // 2. Compact Transport Bar
-            TransportBar(
+            // 2. Transport Bar + Work Area Pre-render Controls
+            TransportAndWorkAreaBar(
                 playheadMs = playheadMs,
                 totalDurationMs = snapshot.totalDurationMs.toLong(),
                 fps = snapshot.meta.fps,
                 isPlaying = isPlaying,
                 snapEnabled = snapEnabled,
+                hasWorkArea = snapshot.workArea != null,
+                prerenderState = prerenderState,
+                isPrerenderReady = isPrerenderReady,
                 onStepBack = { playbackController.stepFrames(-1) },
                 onTogglePlay = { playbackController.togglePlayPause() },
                 onStepForward = { playbackController.stepFrames(1) },
                 onToggleSnap = { snapEnabled = !snapEnabled },
+                onSetWorkAreaStart = {
+                    val existingEnd = snapshot.workArea?.endMs?.toLong()
+                    val start = playheadMs.coerceAtLeast(0L)
+                    val end = if (existingEnd != null && existingEnd > start + 100L) {
+                        existingEnd
+                    } else {
+                        maxOf(start + 2000L, snapshot.totalDurationMs.toLong().coerceAtLeast(start + 1000L))
+                    }
+                    runCatching {
+                        session.setWorkArea(start.toULong(), end.toULong())
+                        refreshSnapshot(saveAfter = true)
+                    }.onFailure { showError(it) }
+                },
+                onSetWorkAreaEnd = {
+                    val existingStart = snapshot.workArea?.startMs?.toLong()
+                    val end = playheadMs.coerceAtLeast(200L)
+                    val start = if (existingStart != null && existingStart < end - 100L) {
+                        existingStart
+                    } else {
+                        (end - 2000L).coerceAtLeast(0L)
+                    }
+                    runCatching {
+                        session.setWorkArea(start.toULong(), end.toULong())
+                        refreshSnapshot(saveAfter = true)
+                    }.onFailure { showError(it) }
+                },
+                onClearWorkArea = {
+                    prerenderer.cancel()
+                    session.clearWorkArea()
+                    refreshSnapshot(saveAfter = true)
+                },
+                onPrerenderAction = {
+                    if (prerenderState is PrerenderState.Rendering) {
+                        prerenderer.cancel()
+                    } else {
+                        playbackController.pause()
+                        prerenderer.startPrerender(snapshot, useProxies)
+                    }
+                },
             )
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-            // 3. Multi-track Interactive Timeline (~62% height)
+            // 3. Multi-track Interactive Timeline (~64% height)
             TimelineView(
                 snapshot = snapshot,
                 playheadMs = playheadMs,
                 selectedClipId = selectedClipId,
                 snapEnabled = snapEnabled,
+                useProxies = useProxies,
+                prerenderReady = isPrerenderReady,
                 thumbnailCache = thumbnailCache,
                 onScrubStart = { playbackController.pause() },
                 onScrubTo = { ms -> playbackController.seekTo(ms) },
@@ -558,6 +679,12 @@ fun EditorScreen(
                         session.deleteTrack(trackId)
                         refreshSnapshot(saveAfter = true)
                     }.onFailure { showError(it) }
+                },
+                onUpdateWorkArea = { startMs, endMs ->
+                    runCatching {
+                        session.setWorkArea(startMs, endMs)
+                        refreshSnapshot(saveAfter = false)
+                    }
                 },
                 onBeginGesture = {
                     playbackController.pause()
@@ -600,7 +727,7 @@ fun EditorScreen(
                 },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(0.62f),
+                    .weight(0.64f),
             )
         }
     }
@@ -664,6 +791,78 @@ fun EditorScreen(
         )
     }
 
+    if (showSlicerSheet) {
+        SlicerSheet(
+            videoAssets = videoAssets,
+            segments = snapshot.segments,
+            useProxies = useProxies,
+            thumbnailCache = thumbnailCache,
+            onImportVideo = {
+                importToTimeline = false
+                videoPicker.launch(arrayOf("video/*"))
+            },
+            onAddSegment = { assetId, name, inMs, outMs ->
+                runCatching {
+                    val segId = session.addSegment(assetId, name, inMs, outMs)
+                    refreshSnapshot(saveAfter = true)
+                    segId
+                }
+            },
+            onAddSegmentToTimeline = { segmentId ->
+                runCatching {
+                    val targetTrackId = snapshot.tracks
+                        .firstOrNull { it.kind == FfiTrackKind.VIDEO }
+                        ?.id
+                        ?: session.addTrack(FfiTrackKind.VIDEO)
+                    val placedClipId = session.addSegmentToTimeline(
+                        segmentId = segmentId,
+                        trackId = targetTrackId,
+                        startMs = playheadMs.toULong(),
+                    )
+                    selectedClipId = placedClipId
+                    refreshSnapshot(saveAfter = true)
+                }.onFailure { showError(it) }
+            },
+            onDeleteSegment = { segmentId ->
+                runCatching {
+                    session.deleteSegment(segmentId)
+                    refreshSnapshot(saveAfter = true)
+                }.onFailure { showError(it) }
+            },
+            onDismiss = { showSlicerSheet = false },
+        )
+    }
+
+    if (showProxySheet) {
+        ProxySheet(
+            proxyConfig = snapshot.meta.proxy,
+            useProxiesInPreview = useProxies,
+            videoAssets = videoAssets,
+            statuses = proxyStatuses,
+            cacheSizeBytes = proxyGenerator.cacheSizeBytes(),
+            onToggleUseProxiesInPreview = { next -> useProxies = next },
+            onUpdateProxyConfig = { updated ->
+                runCatching {
+                    session.updateProxyConfig(updated)
+                    refreshSnapshot(saveAfter = true)
+                }.onFailure { showError(it) }
+            },
+            onRebuildProxy = { asset ->
+                proxyGenerator.enqueue(asset, snapshot.meta.proxy)
+            },
+            onClearProxyCache = {
+                proxyGenerator.clearAllProxies()
+                runCatching {
+                    videoAssets.forEach { asset ->
+                        session.setAssetProxyPath(asset.id, null)
+                    }
+                    refreshSnapshot(saveAfter = true)
+                }.onFailure { showError(it) }
+            },
+            onDismiss = { showProxySheet = false },
+        )
+    }
+
     if (showExportSheet) {
         ExportConfigSheet(
             meta = snapshot.meta,
@@ -694,148 +893,248 @@ fun EditorScreen(
 }
 
 @Composable
-private fun TransportBar(
+private fun TransportAndWorkAreaBar(
     playheadMs: Long,
     totalDurationMs: Long,
     fps: UInt,
     isPlaying: Boolean,
     snapEnabled: Boolean,
+    hasWorkArea: Boolean,
+    prerenderState: PrerenderState,
+    isPrerenderReady: Boolean,
     onStepBack: () -> Unit,
     onTogglePlay: () -> Unit,
     onStepForward: () -> Unit,
     onToggleSnap: () -> Unit,
+    onSetWorkAreaStart: () -> Unit,
+    onSetWorkAreaEnd: () -> Unit,
+    onClearWorkArea: () -> Unit,
+    onPrerenderAction: () -> Unit,
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surface,
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 6.dp),
-        ) {
-            Column {
-                Text(
-                    text = formatTimecode(playheadMs, fps),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-                Text(
-                    text = "/ ${formatTimecode(totalDurationMs, fps)}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-
+        Column {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
             ) {
-                Surface(
-                    onClick = onStepBack,
-                    shape = RoundedCornerShape(8.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.ChevronLeft,
-                            contentDescription = "Назад на 1 кадр",
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Text(
-                            text = "1к",
-                            style = MaterialTheme.typography.labelSmall,
-                        )
-                    }
+                Column {
+                    Text(
+                        text = formatTimecode(playheadMs, fps),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = "/ ${formatTimecode(totalDurationMs, fps)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
 
-                Surface(
-                    onClick = onTogglePlay,
-                    shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.primary,
-                    contentColor = MaterialTheme.colorScheme.onPrimary,
-                ) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
-                    ) {
-                        Icon(
-                            imageVector = if (isPlaying) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
-                            contentDescription = if (isPlaying) "Пауза" else "Воспроизведение",
-                            modifier = Modifier.size(20.dp),
-                        )
-                    }
-                }
-
-                Surface(
-                    onClick = onStepForward,
-                    shape = RoundedCornerShape(8.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                    ) {
-                        Text(
-                            text = "1к",
-                            style = MaterialTheme.typography.labelSmall,
-                        )
-                        Icon(
-                            imageVector = Icons.Outlined.ChevronRight,
-                            contentDescription = "Вперёд на 1 кадр",
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
-                }
-            }
-
-            Surface(
-                onClick = onToggleSnap,
-                shape = RoundedCornerShape(8.dp),
-                color = if (snapEnabled) {
-                    MaterialTheme.colorScheme.primaryContainer
-                } else {
-                    MaterialTheme.colorScheme.surfaceContainer
-                },
-                border = BorderStroke(
-                    1.dp,
-                    if (snapEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
-                ),
-            ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
                 ) {
-                    Icon(
-                        imageVector = Icons.Outlined.FilterCenterFocus,
-                        contentDescription = "Магнит",
-                        tint = if (snapEnabled) {
-                            MaterialTheme.colorScheme.onPrimaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                        modifier = Modifier.size(15.dp),
-                    )
-                    Text(
-                        text = if (snapEnabled) "Snap" else "Off",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (snapEnabled) {
-                            MaterialTheme.colorScheme.onPrimaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                    )
+                    Surface(
+                        onClick = onStepBack,
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.ChevronLeft,
+                                contentDescription = "Назад на 1 кадр",
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = "1к",
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                        }
+                    }
+
+                    Surface(
+                        onClick = onTogglePlay,
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary,
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (isPlaying) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
+                                contentDescription = if (isPlaying) "Пауза" else "Воспроизведение",
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+
+                    Surface(
+                        onClick = onStepForward,
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                        ) {
+                            Text(
+                                text = "1к",
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                            Icon(
+                                imageVector = Icons.Outlined.ChevronRight,
+                                contentDescription = "Вперёд на 1 кадр",
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                }
+
+                Surface(
+                    onClick = onToggleSnap,
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (snapEnabled) {
+                        MaterialTheme.colorScheme.primaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainer
+                    },
+                    border = BorderStroke(
+                        1.dp,
+                        if (snapEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                    ),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.FilterCenterFocus,
+                            contentDescription = "Магнит",
+                            tint = if (snapEnabled) {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Text(
+                            text = if (snapEnabled) "Snap" else "Off",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (snapEnabled) {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                    }
+                }
+            }
+
+            // Work Area & Pre-render strip
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, end = 12.dp, bottom = 6.dp),
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    SmallChipButton(label = "[ Начало", onClick = onSetWorkAreaStart)
+                    SmallChipButton(label = "Конец ]", onClick = onSetWorkAreaEnd)
+                    if (hasWorkArea) {
+                        SmallChipButton(label = "Сброс", onClick = onClearWorkArea)
+                    }
+                }
+
+                val prerenderText = when (prerenderState) {
+                    is PrerenderState.Rendering -> "Рендер ${prerenderState.progressPercent}% ×"
+                    is PrerenderState.Ready -> if (isPrerenderReady) "Готово" else "Предрендер"
+                    is PrerenderState.Failed -> "Повтор"
+                    PrerenderState.Idle -> "Предрендер"
+                }
+
+                Surface(
+                    onClick = { if (hasWorkArea) onPrerenderAction() },
+                    shape = RoundedCornerShape(8.dp),
+                    color = when {
+                        isPrerenderReady -> Color(0xFF1E3325)
+                        hasWorkArea -> MaterialTheme.colorScheme.surfaceContainerHigh
+                        else -> MaterialTheme.colorScheme.surfaceContainer
+                    },
+                    border = BorderStroke(
+                        1.dp,
+                        if (isPrerenderReady) Color(0xFF7EC898) else MaterialTheme.colorScheme.outlineVariant,
+                    ),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (isPrerenderReady) {
+                                Icons.Outlined.CheckCircleOutline
+                            } else {
+                                Icons.Outlined.Bolt
+                            },
+                            contentDescription = "Предрендер зоны",
+                            tint = when {
+                                isPrerenderReady -> Color(0xFF7EC898)
+                                hasWorkArea -> MaterialTheme.colorScheme.onSurface
+                                else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                            },
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Text(
+                            text = prerenderText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = when {
+                                isPrerenderReady -> Color(0xFF7EC898)
+                                hasWorkArea -> MaterialTheme.colorScheme.onSurface
+                                else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                            },
+                        )
+                    }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SmallChipButton(
+    label: String,
+    onClick: () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(7.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+        )
     }
 }
 
@@ -849,6 +1148,7 @@ private fun EditorBottomToolbar(
     onAddAudio: () -> Unit,
     onOpenTrackMenu: () -> Unit,
     onAddTrack: (FfiTrackKind) -> Unit,
+    onOpenSlicer: () -> Unit,
     onOpenBeats: () -> Unit,
     onSplitClip: () -> Unit,
     onOpenSpeed: () -> Unit,
@@ -869,7 +1169,7 @@ private fun EditorBottomToolbar(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                    .padding(horizontal = 4.dp, vertical = 8.dp),
             ) {
                 if (selectedClip == null) {
                     ToolbarActionItem(
@@ -905,6 +1205,12 @@ private fun EditorBottomToolbar(
                             )
                         }
                     }
+                    ToolbarActionItem(
+                        icon = Icons.Outlined.MovieFilter,
+                        label = "Нарезка",
+                        onClick = onOpenSlicer,
+                        modifier = Modifier.weight(1f),
+                    )
                     ToolbarActionItem(
                         icon = Icons.Outlined.GraphicEq,
                         label = "Биты",
@@ -1013,7 +1319,7 @@ private fun ClipSpeedDialog(
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     presets.forEach { p ->
                         FilterChip(
-                            selected = kotlin.math.abs(speed - p) < 0.03f,
+                            selected = abs(speed - p) < 0.03f,
                             onClick = { speed = p },
                             label = { Text("${p}x") },
                         )

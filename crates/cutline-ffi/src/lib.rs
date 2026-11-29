@@ -3,16 +3,20 @@ use std::sync::{Arc, Mutex};
 
 use cutline_audio::{analyze_audio, AudioAnalysis, AudioError, BeatFocus, BeatMarker};
 use cutline_core::{
-    add_clip_to_track, add_media_asset as core_add_media_asset, add_track as core_add_track,
-    core_version as core_crate_version, create_project, delete_clip as core_delete_clip,
+    add_clip_to_track, add_media_asset as core_add_media_asset, add_segment as core_add_segment,
+    add_segment_to_timeline as core_add_segment_to_timeline, add_track as core_add_track,
+    clear_work_area as core_clear_work_area, core_version as core_crate_version, create_project,
+    delete_clip as core_delete_clip, delete_segment as core_delete_segment,
     delete_track as core_delete_track, deserialize_project, duplicate_clip as core_duplicate_clip,
     move_clip as core_move_clip, recommended_bitrate_kbps, serialize_project,
+    set_asset_proxy_path as core_set_asset_proxy_path,
     set_asset_waveform_peaks as core_set_waveform, set_clip_speed as core_set_clip_speed,
-    split_clip as core_split_clip, toggle_track_mute as core_toggle_track_mute,
-    total_timeline_duration_ms, trim_clip as core_trim_clip, BitrateMode, CoreError, EditFeedback,
-    ExportConfig, ExportFormat, MediaAsset, MediaKind, Project, ProjectHistory, ProxyConfig,
-    ProxyQuality, ProxyResolution, Resolution, ResolutionPresetSpec, TimelineClip, Track,
-    TrackKind, TrimEdge, VideoCodec,
+    set_work_area as core_set_work_area, split_clip as core_split_clip,
+    toggle_track_mute as core_toggle_track_mute, total_timeline_duration_ms,
+    trim_clip as core_trim_clip, update_proxy_config as core_update_proxy_config, BitrateMode,
+    ClipSegment, CoreError, EditFeedback, ExportConfig, ExportFormat, MediaAsset, MediaKind,
+    Project, ProjectHistory, ProxyConfig, ProxyQuality, ProxyResolution, Resolution,
+    ResolutionPresetSpec, TimelineClip, Track, TrackKind, TrimEdge, VideoCodec, WorkArea,
 };
 
 uniffi::setup_scaffolding!();
@@ -467,12 +471,51 @@ impl From<&Track> for FfiTrack {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FfiWorkArea {
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+impl From<WorkArea> for FfiWorkArea {
+    fn from(value: WorkArea) -> Self {
+        Self {
+            start_ms: value.start_ms,
+            end_ms: value.end_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiClipSegment {
+    pub id: String,
+    pub asset_id: String,
+    pub name: String,
+    pub source_in_ms: u64,
+    pub source_out_ms: u64,
+}
+
+impl From<&ClipSegment> for FfiClipSegment {
+    fn from(seg: &ClipSegment) -> Self {
+        Self {
+            id: seg.id.clone(),
+            asset_id: seg.asset_id.clone(),
+            name: seg.name.clone(),
+            source_in_ms: seg.source_in_ms,
+            source_out_ms: seg.source_out_ms,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct FfiTimelineSnapshot {
     pub meta: FfiProjectMeta,
     pub export_config: FfiExportConfig,
     pub assets: Vec<FfiMediaAsset>,
+    pub segments: Vec<FfiClipSegment>,
     pub tracks: Vec<FfiTrack>,
+    pub work_area: Option<FfiWorkArea>,
+    pub timeline_revision: u64,
     pub active_beats: Vec<FfiBeatMarker>,
     pub beat_source_asset_id: Option<String>,
     pub can_undo: bool,
@@ -560,6 +603,7 @@ pub fn analyze_audio_file(
 struct SessionInner {
     project: Project,
     history: ProjectHistory,
+    timeline_revision: u64,
 }
 
 /// Stateful editing session holding the active [`Project`] and undo/redo history.
@@ -586,6 +630,7 @@ impl EditorSession {
             inner: Mutex::new(SessionInner {
                 project,
                 history: ProjectHistory::new(),
+                timeline_revision: 1,
             }),
         }))
     }
@@ -596,7 +641,7 @@ impl EditorSession {
         Ok(serialize_project(&guard.project)?)
     }
 
-    /// Returns a read-only snapshot of project metadata, tracks, clips, beats, and undo/redo state.
+    /// Returns a read-only snapshot of project metadata, tracks, clips, segments, beats, work area, and revision.
     pub fn get_snapshot(&self) -> FfiTimelineSnapshot {
         let guard = self.lock_inner();
         let project = &guard.project;
@@ -611,7 +656,10 @@ impl EditorSession {
             meta: FfiProjectMeta::from(project),
             export_config: project.export_defaults.into(),
             assets: project.assets.iter().map(Into::into).collect(),
+            segments: project.segments.iter().map(Into::into).collect(),
             tracks: project.tracks.iter().map(Into::into).collect(),
+            work_area: project.work_area.map(Into::into),
+            timeline_revision: guard.timeline_revision,
             active_beats,
             beat_source_asset_id: project.beats.source_asset_id.clone(),
             can_undo: guard.history.can_undo(),
@@ -633,8 +681,16 @@ impl EditorSession {
     /// Reverts the project back to the snapshot captured by [`Self::begin_gesture`].
     pub fn cancel_gesture(&self) -> bool {
         let mut guard = self.lock_inner();
-        let SessionInner { project, history } = &mut *guard;
-        history.cancel_gesture(project)
+        let SessionInner {
+            project,
+            history,
+            timeline_revision,
+        } = &mut *guard;
+        let reverted = history.cancel_gesture(project);
+        if reverted {
+            *timeline_revision = timeline_revision.saturating_add(1);
+        }
+        reverted
     }
 
     /// Stores decoded beat analysis results in the project state.
@@ -736,6 +792,7 @@ impl EditorSession {
         let snapshot = guard.project.clone();
         let id = core_add_track(&mut guard.project, kind.into());
         guard.history.push_snapshot(snapshot);
+        guard.timeline_revision = guard.timeline_revision.saturating_add(1);
         id
     }
 
@@ -745,6 +802,7 @@ impl EditorSession {
         let snapshot = guard.project.clone();
         let muted = core_toggle_track_mute(&mut guard.project, &track_id)?;
         guard.history.push_snapshot(snapshot);
+        guard.timeline_revision = guard.timeline_revision.saturating_add(1);
         Ok(muted)
     }
 
@@ -754,6 +812,7 @@ impl EditorSession {
         let snapshot = guard.project.clone();
         core_delete_track(&mut guard.project, &track_id)?;
         guard.history.push_snapshot(snapshot);
+        guard.timeline_revision = guard.timeline_revision.saturating_add(1);
         Ok(())
     }
 
@@ -779,6 +838,7 @@ impl EditorSession {
             speed,
         )?;
         guard.history.push_snapshot(snapshot);
+        guard.timeline_revision = guard.timeline_revision.saturating_add(1);
         Ok(clip_id)
     }
 
@@ -811,6 +871,7 @@ impl EditorSession {
         } else {
             guard.history.ensure_gesture_committed();
         }
+        guard.timeline_revision = guard.timeline_revision.saturating_add(1);
         Ok(feedback.into())
     }
 
@@ -843,6 +904,7 @@ impl EditorSession {
         } else {
             guard.history.ensure_gesture_committed();
         }
+        guard.timeline_revision = guard.timeline_revision.saturating_add(1);
         Ok(feedback.into())
     }
 
@@ -852,6 +914,7 @@ impl EditorSession {
         let snapshot = guard.project.clone();
         let (left_id, right_id) = core_split_clip(&mut guard.project, &clip_id, split_at_ms)?;
         guard.history.push_snapshot(snapshot);
+        guard.timeline_revision = guard.timeline_revision.saturating_add(1);
         Ok(vec![left_id, right_id])
     }
 
@@ -861,6 +924,7 @@ impl EditorSession {
         let snapshot = guard.project.clone();
         let new_id = core_duplicate_clip(&mut guard.project, &clip_id)?;
         guard.history.push_snapshot(snapshot);
+        guard.timeline_revision = guard.timeline_revision.saturating_add(1);
         Ok(new_id)
     }
 
@@ -870,6 +934,7 @@ impl EditorSession {
         let snapshot = guard.project.clone();
         core_set_clip_speed(&mut guard.project, &clip_id, speed)?;
         guard.history.push_snapshot(snapshot);
+        guard.timeline_revision = guard.timeline_revision.saturating_add(1);
         Ok(())
     }
 
@@ -879,21 +944,105 @@ impl EditorSession {
         let snapshot = guard.project.clone();
         core_delete_clip(&mut guard.project, &clip_id)?;
         guard.history.push_snapshot(snapshot);
+        guard.timeline_revision = guard.timeline_revision.saturating_add(1);
+        Ok(())
+    }
+
+    /// Sets the work area `[start_ms..end_ms]` for loop/pre-render.
+    pub fn set_work_area(&self, start_ms: u64, end_ms: u64) -> Result<(), FfiError> {
+        let mut guard = self.lock_inner();
+        core_set_work_area(&mut guard.project, start_ms, end_ms)?;
+        Ok(())
+    }
+
+    /// Clears the active work area selection.
+    pub fn clear_work_area(&self) {
+        let mut guard = self.lock_inner();
+        core_clear_work_area(&mut guard.project);
+    }
+
+    /// Creates a named slice (`ClipSegment`) from an imported asset.
+    pub fn add_segment(
+        &self,
+        asset_id: String,
+        name: String,
+        source_in_ms: u64,
+        source_out_ms: u64,
+    ) -> Result<String, FfiError> {
+        let mut guard = self.lock_inner();
+        let id = core_add_segment(&mut guard.project, &asset_id, &name, source_in_ms, source_out_ms)?;
+        Ok(id)
+    }
+
+    /// Deletes a saved slice (`ClipSegment`) by ID.
+    pub fn delete_segment(&self, segment_id: String) -> Result<(), FfiError> {
+        let mut guard = self.lock_inner();
+        core_delete_segment(&mut guard.project, &segment_id)?;
+        Ok(())
+    }
+
+    /// Places a saved segment onto `track_id` near `start_ms` and records Undo history.
+    pub fn add_segment_to_timeline(
+        &self,
+        segment_id: String,
+        track_id: String,
+        start_ms: u64,
+    ) -> Result<String, FfiError> {
+        let mut guard = self.lock_inner();
+        let snapshot = guard.project.clone();
+        let clip_id =
+            core_add_segment_to_timeline(&mut guard.project, &segment_id, &track_id, start_ms)?;
+        guard.history.push_snapshot(snapshot);
+        guard.timeline_revision = guard.timeline_revision.saturating_add(1);
+        Ok(clip_id)
+    }
+
+    /// Stores or clears the generated proxy file path on a media asset.
+    pub fn set_asset_proxy_path(
+        &self,
+        asset_id: String,
+        proxy_path: Option<String>,
+    ) -> Result<(), FfiError> {
+        let mut guard = self.lock_inner();
+        core_set_asset_proxy_path(&mut guard.project, &asset_id, proxy_path)?;
+        Ok(())
+    }
+
+    /// Updates project proxy configuration settings.
+    pub fn update_proxy_config(&self, proxy: FfiProxyConfig) -> Result<(), FfiError> {
+        let mut guard = self.lock_inner();
+        core_update_proxy_config(&mut guard.project, proxy.into())?;
         Ok(())
     }
 
     /// Undoes the last timeline mutation.
     pub fn undo(&self) -> bool {
         let mut guard = self.lock_inner();
-        let SessionInner { project, history } = &mut *guard;
-        history.undo(project)
+        let SessionInner {
+            project,
+            history,
+            timeline_revision,
+        } = &mut *guard;
+        let changed = history.undo(project);
+        if changed {
+            *timeline_revision = timeline_revision.saturating_add(1);
+        }
+        changed
     }
 
     /// Re-applies the last undone timeline mutation.
     pub fn redo(&self) -> bool {
         let mut guard = self.lock_inner();
-        let SessionInner { project, history } = &mut *guard;
-        history.redo(project)
+        let SessionInner {
+            project,
+            history,
+            timeline_revision,
+        } = &mut *guard;
+        let changed = history.redo(project);
+        if changed {
+            *timeline_revision = timeline_revision.saturating_add(1);
+        }
+        changed
     }
 }
 
@@ -998,6 +1147,37 @@ mod tests {
         let halves = session.split_clip(clip_id, 2000).unwrap();
         assert_eq!(halves.len(), 2);
         assert!(session.get_snapshot().can_undo);
+
+        let rev_before = session.get_snapshot().timeline_revision;
+        session.set_work_area(500, 2500).unwrap();
+        assert_eq!(
+            session.get_snapshot().work_area,
+            Some(FfiWorkArea {
+                start_ms: 500,
+                end_ms: 2500
+            })
+        );
+
+        let asset_id_for_seg = session.get_snapshot().assets[0].id.clone();
+        let seg_id = session
+            .add_segment(asset_id_for_seg.clone(), "Cut 1".to_string(), 1000, 3000)
+            .unwrap();
+        let placed_clip_id = session
+            .add_segment_to_timeline(seg_id.clone(), video_track_id.clone(), 0)
+            .unwrap();
+        assert!(!placed_clip_id.is_empty());
+        assert!(session.get_snapshot().timeline_revision > rev_before);
+
+        session
+            .set_asset_proxy_path(asset_id_for_seg, Some("/tmp/intro_proxy.mp4".to_string()))
+            .unwrap();
+        assert_eq!(
+            session.get_snapshot().assets[0].proxy_path.as_deref(),
+            Some("/tmp/intro_proxy.mp4")
+        );
+        session.delete_segment(seg_id).unwrap();
+        session.clear_work_area();
+        assert!(session.get_snapshot().work_area.is_none());
 
         let exported = session.export_json().unwrap();
         let meta = parse_project_meta(exported).unwrap();

@@ -374,6 +374,13 @@ impl BeatTrackState {
     }
 }
 
+/// Selected loop/pre-render range on the timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkArea {
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
 /// Root Cutline project document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project {
@@ -387,4 +394,6 @@ pub struct Project {
     pub tracks: Vec<Track>,
     #[serde(default)]
     pub beats: BeatTrackState,
+    #[serde(default)]
+    pub work_area: Option<WorkArea>,
 }

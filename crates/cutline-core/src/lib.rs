@@ -8,19 +8,21 @@ pub use models::{
     BeatTrackState, BitrateMode, ClipSegment, EffectInstance, ExportConfig, ExportFormat,
     MediaAsset, MediaKind, Project, ProjectMeta, ProxyConfig, ProxyQuality, ProxyResolution,
     Resolution, ResolutionPreset, ResolutionPresetSpec, TimelineClip, Track, TrackKind,
-    TransitionRef, VideoCodec, DEFAULT_AUDIO_BITRATE_KBPS, DEFAULT_BEAT_MIN_INTERVAL_MS,
+    TransitionRef, VideoCodec, WorkArea, DEFAULT_AUDIO_BITRATE_KBPS, DEFAULT_BEAT_MIN_INTERVAL_MS,
     DEFAULT_BEAT_SENSITIVITY, DEFAULT_PROXY_KEYFRAME_INTERVAL_MS, MAX_CLIP_SPEED, MAX_DIMENSION,
     MAX_EDIT_CLIP_SPEED, MAX_FPS, MIN_CLIP_SPEED, MIN_DIMENSION, MIN_EDIT_CLIP_SPEED, MIN_FPS,
 };
 pub use project::{
     core_version, create_project, deserialize_project, recommended_bitrate_kbps,
-    serialize_project, validate_project_params,
+    serialize_project, validate_project_params, validate_proxy_config,
 };
 pub use timeline::{
-    add_clip_to_track, add_media_asset, add_track, delete_clip, delete_track, duplicate_clip,
-    frame_duration_ms, move_clip, quantize_to_frame, set_asset_waveform_peaks, set_clip_speed,
-    snap_time, split_clip, toggle_track_mute, total_timeline_duration_ms, trim_clip, EditFeedback,
-    ProjectHistory, SnapResult, SnapTarget, TrimEdge, MAX_HISTORY_STEPS,
+    add_clip_to_track, add_media_asset, add_segment, add_segment_to_timeline, add_track,
+    clear_work_area, delete_clip, delete_segment, delete_track, duplicate_clip, frame_duration_ms,
+    move_clip, quantize_to_frame, set_asset_proxy_path, set_asset_waveform_peaks, set_clip_speed,
+    set_work_area, snap_time, split_clip, toggle_track_mute, total_timeline_duration_ms,
+    trim_clip, update_proxy_config, EditFeedback, ProjectHistory, SnapResult, SnapTarget,
+    TrimEdge, MAX_HISTORY_STEPS,
 };
 
 #[cfg(test)]
@@ -664,5 +666,81 @@ mod tests {
 
         delete_track(&mut project, &a2).unwrap();
         assert_eq!(project.tracks.len(), 3);
+    }
+
+    #[test]
+    fn work_area_segments_and_proxy_config_work_and_serialize() {
+        let (mut project, video_asset, _) = test_project_with_video_and_audio_assets();
+        let v1 = project.tracks[0].id.clone();
+
+        // WorkArea validation and clear
+        assert_eq!(
+            set_work_area(&mut project, 2000, 2000),
+            Err(CoreError::InvalidWorkArea {
+                start_ms: 2000,
+                end_ms: 2000
+            })
+        );
+        set_work_area(&mut project, 1000, 3500).unwrap();
+        assert_eq!(
+            project.work_area,
+            Some(WorkArea {
+                start_ms: 1000,
+                end_ms: 3500
+            })
+        );
+
+        // Segment validation + placement in nearest non-overlapping slot
+        assert_eq!(
+            add_segment(&mut project, &video_asset, "  ", 0, 1000),
+            Err(CoreError::InvalidSegmentName)
+        );
+        assert!(matches!(
+            add_segment(&mut project, &video_asset, "Too long", 0, 15_000),
+            Err(CoreError::InvalidSourceRange { .. })
+        ));
+        let seg_id = add_segment(&mut project, &video_asset, "Clip 1", 1000, 3000).unwrap();
+        assert_eq!(project.segments.len(), 1);
+
+        // Existing clip occupies [0..1500]; placing segment at 500ms resolves cleanly to 1500ms.
+        add_clip_to_track(&mut project, &v1, &video_asset, Some(0), 0, 1500, 1.0).unwrap();
+        let placed_id = add_segment_to_timeline(&mut project, &seg_id, &v1, 500).unwrap();
+        let placed = project.tracks[0]
+            .clips
+            .iter()
+            .find(|c| c.id == placed_id)
+            .unwrap();
+        assert_eq!(placed.timeline_start_ms, 1500);
+        assert_eq!(placed.source_in_ms, 1000);
+        assert_eq!(placed.source_out_ms, 3000);
+
+        // Proxy path & config updates
+        set_asset_proxy_path(&mut project, &video_asset, Some("/tmp/proxy.mp4".into())).unwrap();
+        assert_eq!(
+            project.assets[0].proxy_path.as_deref(),
+            Some("/tmp/proxy.mp4")
+        );
+        update_proxy_config(
+            &mut project,
+            ProxyConfig {
+                enabled: false,
+                resolution_preset: ProxyResolution::P720,
+                fps_limit: Some(30),
+                keyframe_interval_ms: 500,
+                quality: ProxyQuality::High,
+            },
+        )
+        .unwrap();
+        assert!(!project.meta.proxy.enabled);
+
+        let json = serialize_project(&project).unwrap();
+        let roundtrip = deserialize_project(&json).unwrap();
+        assert_eq!(roundtrip.work_area, project.work_area);
+        assert_eq!(roundtrip.segments, project.segments);
+
+        delete_segment(&mut project, &seg_id).unwrap();
+        assert!(project.segments.is_empty());
+        clear_work_area(&mut project);
+        assert_eq!(project.work_area, None);
     }
 }

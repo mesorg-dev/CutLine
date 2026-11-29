@@ -29,6 +29,27 @@ fn validate_dimension(dimension: &'static str, value: u32) -> Result<(), CoreErr
     Ok(())
 }
 
+/// Validates proxy settings independently from full project validation.
+pub fn validate_proxy_config(proxy: &ProxyConfig) -> Result<(), CoreError> {
+    if let Some(limit) = proxy.fps_limit {
+        if !(MIN_FPS..=MAX_FPS).contains(&limit) {
+            return Err(CoreError::InvalidProxyFpsLimit {
+                value: limit,
+                min: MIN_FPS,
+                max: MAX_FPS,
+            });
+        }
+    }
+
+    if proxy.keyframe_interval_ms == 0 {
+        return Err(CoreError::InvalidKeyframeInterval {
+            value: proxy.keyframe_interval_ms,
+        });
+    }
+
+    Ok(())
+}
+
 /// Validates project resolution, FPS, name, and proxy settings.
 pub fn validate_project_params(
     name: &str,
@@ -50,23 +71,7 @@ pub fn validate_project_params(
         });
     }
 
-    if let Some(limit) = proxy.fps_limit {
-        if !(MIN_FPS..=MAX_FPS).contains(&limit) {
-            return Err(CoreError::InvalidProxyFpsLimit {
-                value: limit,
-                min: MIN_FPS,
-                max: MAX_FPS,
-            });
-        }
-    }
-
-    if proxy.keyframe_interval_ms == 0 {
-        return Err(CoreError::InvalidKeyframeInterval {
-            value: proxy.keyframe_interval_ms,
-        });
-    }
-
-    Ok(())
+    validate_proxy_config(proxy)
 }
 
 /// Returns current UNIX epoch time in milliseconds.
@@ -122,6 +127,7 @@ pub fn create_project(
             },
         ],
         beats: BeatTrackState::default(),
+        work_area: None,
     })
 }
 

@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -52,6 +53,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
@@ -85,6 +87,8 @@ import uniffi.cutline_ffi.FfiTimelineSnapshot
 import uniffi.cutline_ffi.FfiTrack
 import uniffi.cutline_ffi.FfiTrackKind
 import uniffi.cutline_ffi.FfiTrimEdge
+import uniffi.cutline_ffi.FfiWorkArea
+import java.io.File
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -105,12 +109,15 @@ fun TimelineView(
     playheadMs: Long,
     selectedClipId: String?,
     snapEnabled: Boolean,
+    useProxies: Boolean,
+    prerenderReady: Boolean,
     thumbnailCache: ThumbnailCache,
     onScrubStart: () -> Unit,
     onScrubTo: (Long) -> Unit,
     onSelectClip: (String?) -> Unit,
     onToggleTrackMute: (String) -> Unit,
     onDeleteTrack: (String) -> Unit,
+    onUpdateWorkArea: (ULong, ULong) -> Unit,
     onBeginGesture: () -> Unit,
     onMoveClip: (
         clipId: String,
@@ -153,6 +160,8 @@ fun TimelineView(
     val currentSnapEnabled by rememberUpdatedState(snapEnabled)
     val currentMaxTimelineMs by rememberUpdatedState(maxTimelineMs)
     val currentTracks by rememberUpdatedState(snapshot.tracks)
+    val currentSelectedClipId by rememberUpdatedState(selectedClipId)
+    val currentWorkArea by rememberUpdatedState(snapshot.workArea)
 
     val trackVerticalBoundsPx = remember(snapshot.tracks, density) {
         with(density) {
@@ -280,9 +289,71 @@ fun TimelineView(
                             pxPerMs = pxPerMs,
                             centerX = timelineCenterX,
                             beats = snapshot.activeBeats,
+                            workArea = snapshot.workArea,
+                            prerenderReady = prerenderReady,
                             activeSnapTimeMs = activeSnapTimeMs,
                             textMeasurer = textMeasurer,
                         )
+
+                        // Draggable Work Area start/end edge markers on the Ruler
+                        snapshot.workArea?.let { area ->
+                            val startX = timelineCenterX + (area.startMs.toLong() - playheadMs) * pxPerMs
+                            val endX = timelineCenterX + (area.endMs.toLong() - playheadMs) * pxPerMs
+                            val markerHalfPx = with(density) { 10.dp.toPx() }
+
+                            if (startX in -30f..(timelineAreaWidthPx + 30f)) {
+                                WorkAreaMarkerHandle(
+                                    isStart = true,
+                                    prerenderReady = prerenderReady,
+                                    modifier = Modifier
+                                        .offset { IntOffset((startX - markerHalfPx).roundToInt(), 0) }
+                                        .pointerInput("work_start") {
+                                            var initialMs = 0L
+                                            var totalDx = 0f
+                                            detectHorizontalDragGestures(
+                                                onDragStart = {
+                                                    initialMs = currentWorkArea?.startMs?.toLong() ?: 0L
+                                                    totalDx = 0f
+                                                },
+                                                onHorizontalDrag = { change, dragAmount ->
+                                                    change.consume()
+                                                    totalDx += dragAmount
+                                                    val curEnd = currentWorkArea?.endMs?.toLong() ?: 1000L
+                                                    val nextStart = (initialMs + (totalDx / currentPxPerMs).roundToLong())
+                                                        .coerceIn(0L, (curEnd - 100L).coerceAtLeast(0L))
+                                                    onUpdateWorkArea(nextStart.toULong(), curEnd.toULong())
+                                                },
+                                            )
+                                        },
+                                )
+                            }
+                            if (endX in -30f..(timelineAreaWidthPx + 30f)) {
+                                WorkAreaMarkerHandle(
+                                    isStart = false,
+                                    prerenderReady = prerenderReady,
+                                    modifier = Modifier
+                                        .offset { IntOffset((endX - markerHalfPx).roundToInt(), 0) }
+                                        .pointerInput("work_end") {
+                                            var initialMs = 0L
+                                            var totalDx = 0f
+                                            detectHorizontalDragGestures(
+                                                onDragStart = {
+                                                    initialMs = currentWorkArea?.endMs?.toLong() ?: 1000L
+                                                    totalDx = 0f
+                                                },
+                                                onHorizontalDrag = { change, dragAmount ->
+                                                    change.consume()
+                                                    totalDx += dragAmount
+                                                    val curStart = currentWorkArea?.startMs?.toLong() ?: 0L
+                                                    val nextEnd = (initialMs + (totalDx / currentPxPerMs).roundToLong())
+                                                        .coerceAtLeast(curStart + 100L)
+                                                    onUpdateWorkArea(curStart.toULong(), nextEnd.toULong())
+                                                },
+                                            )
+                                        },
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -435,11 +506,22 @@ fun TimelineView(
 
                                             val clipStartMs = clip.timelineStartMs.toLong()
                                             val clipDurMs = clip.timelineDurationMs.toLong()
-                                            val leftPx = timelineCenterX + (clipStartMs - playheadMs) * pxPerMs
-                                            val widthPx = (clipDurMs * pxPerMs).coerceAtLeast(2f)
+                                            val rawLeftPx = timelineCenterX + (clipStartMs - playheadMs) * pxPerMs
+                                            val rawWidthPx = (clipDurMs * pxPerMs).coerceAtLeast(2f)
+                                            val rawRightPx = rawLeftPx + rawWidthPx
 
-                                            // Skip clips far outside the viewport for smooth scrolling.
-                                            if (leftPx + widthPx >= -120f && leftPx <= timelineAreaWidthPx + 120f) {
+                                            // Skip clips completely outside the viewport; clamp wide clips to avoid parent width cap.
+                                            if (rawRightPx >= -120f && rawLeftPx <= timelineAreaWidthPx + 120f) {
+                                                val visLeftPx = rawLeftPx.coerceAtLeast(-120f)
+                                                val visRightPx = rawRightPx.coerceAtMost(timelineAreaWidthPx + 120f)
+                                                val visWidthPx = (visRightPx - visLeftPx).coerceAtLeast(2f)
+                                                val visStartFrac = ((visLeftPx - rawLeftPx) / rawWidthPx).coerceIn(0f, 1f)
+                                                val visEndFrac = ((visRightPx - rawLeftPx) / rawWidthPx).coerceIn(visStartFrac, 1f)
+                                                val sourceSpan = (clip.sourceOutMs - clip.sourceInMs).toDouble()
+                                                val visSourceInMs = clip.sourceInMs + (sourceSpan * visStartFrac).roundToLong().toULong()
+                                                val visSourceOutMs = (clip.sourceInMs + (sourceSpan * visEndFrac).roundToLong().toULong())
+                                                    .coerceIn(visSourceInMs + 1uL, clip.sourceOutMs.coerceAtLeast(visSourceInMs + 1uL))
+
                                                 val clipRef by rememberUpdatedState(clip)
                                                 val trackIndexRef by rememberUpdatedState(trackIndex)
 
@@ -449,11 +531,14 @@ fun TimelineView(
                                                     trackKind = track.kind,
                                                     isSelected = isSelected,
                                                     isDragging = isDragging,
-                                                    widthPx = widthPx,
+                                                    useProxies = useProxies,
+                                                    visWidthPx = visWidthPx,
+                                                    visSourceInMs = visSourceInMs,
+                                                    visSourceOutMs = visSourceOutMs,
                                                     rowHeight = rowHeight,
                                                     thumbnailCache = thumbnailCache,
                                                     modifier = Modifier
-                                                        .offset { IntOffset(leftPx.roundToInt(), 0) }
+                                                        .offset { IntOffset(visLeftPx.roundToInt(), 0) }
                                                         .zIndex(
                                                             when {
                                                                 isDragging -> 4f
@@ -497,7 +582,12 @@ fun TimelineView(
                                                                     if (!cancelledByMove) {
                                                                         down.consume()
                                                                         releaseChange?.consume()
-                                                                        onSelectClip(clipRef.id)
+                                                                        val nextSelection = if (currentSelectedClipId == clipRef.id) {
+                                                                            null
+                                                                        } else {
+                                                                            clipRef.id
+                                                                        }
+                                                                        onSelectClip(nextSelection)
                                                                     }
                                                                     return@awaitEachGesture
                                                                 }
@@ -575,16 +665,17 @@ fun TimelineView(
                                                         (TRIM_HANDLE_TOUCH_WIDTH / 2).toPx()
                                                     }
 
-                                                    TrimHandle(
-                                                        isLeft = true,
-                                                        rowHeight = rowHeight,
-                                                        modifier = Modifier
-                                                            .offset {
-                                                                IntOffset(
-                                                                    (leftPx - handleHalfPx).roundToInt(),
-                                                                    0,
-                                                                )
-                                                            }
+                                                    if (rawLeftPx in -48f..(timelineAreaWidthPx + 48f)) {
+                                                        TrimHandle(
+                                                            isLeft = true,
+                                                            rowHeight = rowHeight,
+                                                            modifier = Modifier
+                                                                .offset {
+                                                                    IntOffset(
+                                                                        (rawLeftPx - handleHalfPx).roundToInt(),
+                                                                        0,
+                                                                    )
+                                                                }
                                                             .zIndex(5f)
                                                             .pointerInput(clip.id, FfiTrimEdge.START) {
                                                                 var initialEdgeMs = 0L
@@ -623,56 +714,59 @@ fun TimelineView(
                                                                 )
                                                             },
                                                     )
+                                                    }
 
-                                                    TrimHandle(
-                                                        isLeft = false,
-                                                        rowHeight = rowHeight,
-                                                        modifier = Modifier
-                                                            .offset {
-                                                                IntOffset(
-                                                                    (leftPx + widthPx - handleHalfPx).roundToInt(),
-                                                                    0,
-                                                                )
-                                                            }
-                                                            .zIndex(5f)
-                                                            .pointerInput(clip.id, FfiTrimEdge.END) {
-                                                                var initialEdgeMs = 0L
-                                                                var totalDx = 0f
-                                                                var lastSnapMs: Long? = null
-                                                                detectHorizontalDragGestures(
-                                                                    onDragStart = {
-                                                                        onBeginGesture()
-                                                                        initialEdgeMs =
-                                                                            clipRef.timelineStartMs.toLong() +
-                                                                                clipRef.timelineDurationMs.toLong()
-                                                                        totalDx = 0f
-                                                                        lastSnapMs = null
-                                                                    },
-                                                                    onHorizontalDrag = { change, dragAmount ->
-                                                                        change.consume()
-                                                                        totalDx += dragAmount
-                                                                        val reqMs =
-                                                                            (initialEdgeMs + (totalDx / currentPxPerMs).roundToLong())
-                                                                                .coerceAtLeast(1L)
-                                                                        val fb = onTrimClip(
-                                                                            clipRef.id,
-                                                                            FfiTrimEdge.END,
-                                                                            reqMs.toULong(),
-                                                                            currentSnapThresholdMs(),
-                                                                        )
-                                                                        lastSnapMs = triggerSnapHaptic(fb, lastSnapMs)
-                                                                    },
-                                                                    onDragEnd = {
-                                                                        activeSnapTimeMs = null
-                                                                        onEndGesture()
-                                                                    },
-                                                                    onDragCancel = {
-                                                                        activeSnapTimeMs = null
-                                                                        onCancelGesture()
-                                                                    },
-                                                                )
-                                                            },
-                                                    )
+                                                    if (rawRightPx in -48f..(timelineAreaWidthPx + 48f)) {
+                                                        TrimHandle(
+                                                            isLeft = false,
+                                                            rowHeight = rowHeight,
+                                                            modifier = Modifier
+                                                                .offset {
+                                                                    IntOffset(
+                                                                        (rawRightPx - handleHalfPx).roundToInt(),
+                                                                        0,
+                                                                    )
+                                                                }
+                                                                .zIndex(5f)
+                                                                .pointerInput(clip.id, FfiTrimEdge.END) {
+                                                                    var initialEdgeMs = 0L
+                                                                    var totalDx = 0f
+                                                                    var lastSnapMs: Long? = null
+                                                                    detectHorizontalDragGestures(
+                                                                        onDragStart = {
+                                                                            onBeginGesture()
+                                                                            initialEdgeMs =
+                                                                                clipRef.timelineStartMs.toLong() +
+                                                                                    clipRef.timelineDurationMs.toLong()
+                                                                            totalDx = 0f
+                                                                            lastSnapMs = null
+                                                                        },
+                                                                        onHorizontalDrag = { change, dragAmount ->
+                                                                            change.consume()
+                                                                            totalDx += dragAmount
+                                                                            val reqMs =
+                                                                                (initialEdgeMs + (totalDx / currentPxPerMs).roundToLong())
+                                                                                    .coerceAtLeast(1L)
+                                                                            val fb = onTrimClip(
+                                                                                clipRef.id,
+                                                                                FfiTrimEdge.END,
+                                                                                reqMs.toULong(),
+                                                                                currentSnapThresholdMs(),
+                                                                            )
+                                                                            lastSnapMs = triggerSnapHaptic(fb, lastSnapMs)
+                                                                        },
+                                                                        onDragEnd = {
+                                                                            activeSnapTimeMs = null
+                                                                            onEndGesture()
+                                                                        },
+                                                                        onDragCancel = {
+                                                                            activeSnapTimeMs = null
+                                                                            onCancelGesture()
+                                                                        },
+                                                                    )
+                                                                },
+                                                        )
+                                                    }
                                                 }
                                             }
                                         }
@@ -804,13 +898,16 @@ private fun TimelineClipItem(
     trackKind: FfiTrackKind,
     isSelected: Boolean,
     isDragging: Boolean,
-    widthPx: Float,
+    useProxies: Boolean,
+    visWidthPx: Float,
+    visSourceInMs: ULong,
+    visSourceOutMs: ULong,
     rowHeight: androidx.compose.ui.unit.Dp,
     thumbnailCache: ThumbnailCache,
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
-    val widthDp = with(density) { widthPx.toDp() }
+    val widthDp = with(density) { visWidthPx.toDp() }
     val shape = RoundedCornerShape(7.dp)
 
     val borderColor = when {
@@ -820,13 +917,31 @@ private fun TimelineClipItem(
     }
     val borderWidth = if (isSelected || isDragging) 1.5.dp else 1.dp
 
-    var thumbnails by remember(clip.id, clip.sourceInMs, clip.sourceOutMs) {
+    val effectiveVideoPath = remember(asset?.sourcePath, asset?.proxyPath, useProxies) {
+        if (asset == null) {
+            null
+        } else {
+            val proxy = asset.proxyPath
+            if (useProxies && !proxy.isNullOrBlank() && File(proxy).exists()) {
+                proxy
+            } else {
+                asset.sourcePath
+            }
+        }
+    }
+
+    val thumbInMs = remember(visSourceInMs) { (visSourceInMs / 400uL) * 400uL }
+    val thumbOutMs = remember(visSourceOutMs, thumbInMs) {
+        ((visSourceOutMs + 399uL) / 400uL * 400uL).coerceAtLeast(thumbInMs + 1uL)
+    }
+
+    var thumbnails by remember(clip.id, thumbInMs, thumbOutMs, effectiveVideoPath) {
         mutableStateOf(
             if (trackKind == FfiTrackKind.VIDEO && asset != null) {
                 thumbnailCache.getCachedThumbnails(
                     asset.id,
-                    clip.sourceInMs,
-                    clip.sourceOutMs,
+                    thumbInMs,
+                    thumbOutMs,
                     count = 5,
                 )
             } else {
@@ -835,13 +950,13 @@ private fun TimelineClipItem(
         )
     }
 
-    LaunchedEffect(clip.assetId, clip.sourceInMs, clip.sourceOutMs, asset?.sourcePath) {
-        if (trackKind == FfiTrackKind.VIDEO && asset != null && asset.kind == FfiMediaKind.VIDEO) {
+    LaunchedEffect(clip.assetId, thumbInMs, thumbOutMs, effectiveVideoPath) {
+        if (trackKind == FfiTrackKind.VIDEO && asset != null && asset.kind == FfiMediaKind.VIDEO && effectiveVideoPath != null) {
             thumbnails = thumbnailCache.loadClipThumbnails(
                 assetId = asset.id,
-                sourcePath = asset.sourcePath,
-                sourceInMs = clip.sourceInMs,
-                sourceOutMs = clip.sourceOutMs,
+                sourcePath = effectiveVideoPath,
+                sourceInMs = thumbInMs,
+                sourceOutMs = thumbOutMs,
                 count = 5,
             )
         }
@@ -855,7 +970,7 @@ private fun TimelineClipItem(
 
     Box(
         modifier = modifier
-            .width(widthDp)
+            .requiredWidth(widthDp)
             .height(rowHeight)
             .graphicsLayer {
                 if (isDragging) {
@@ -895,8 +1010,8 @@ private fun TimelineClipItem(
             SlicedWaveformCanvas(
                 peaks = asset.waveformPeaks,
                 assetDurationMs = asset.durationMs,
-                sourceInMs = clip.sourceInMs,
-                sourceOutMs = clip.sourceOutMs,
+                sourceInMs = visSourceInMs,
+                sourceOutMs = visSourceOutMs,
                 waveColor = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.78f),
                 modifier = Modifier
                     .fillMaxSize()
@@ -1008,20 +1123,74 @@ private fun TrimHandle(
 }
 
 @Composable
+private fun WorkAreaMarkerHandle(
+    isStart: Boolean,
+    prerenderReady: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val accent = if (prerenderReady) Color(0xFF7EC898) else MaterialTheme.colorScheme.primary
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .width(20.dp)
+            .height(RULER_HEIGHT),
+    ) {
+        Box(
+            modifier = Modifier
+                .width(6.dp)
+                .height(16.dp)
+                .background(
+                    color = accent,
+                    shape = if (isStart) {
+                        RoundedCornerShape(topStart = 3.dp, bottomStart = 3.dp)
+                    } else {
+                        RoundedCornerShape(topEnd = 3.dp, bottomEnd = 3.dp)
+                    },
+                ),
+        )
+    }
+}
+
+@Composable
 private fun RulerCanvas(
     playheadMs: Long,
     pxPerMs: Float,
     centerX: Float,
     beats: List<FfiBeatMarker>,
+    workArea: FfiWorkArea?,
+    prerenderReady: Boolean,
     activeSnapTimeMs: Long?,
     textMeasurer: androidx.compose.ui.text.TextMeasurer,
 ) {
     val tickColor = MaterialTheme.colorScheme.outline
     val labelColor = MaterialTheme.colorScheme.onSurfaceVariant
     val beatColor = MaterialTheme.colorScheme.primary
+    val workAreaColor = if (prerenderReady) {
+        Color(0xFF7EC898).copy(alpha = 0.24f)
+    } else {
+        MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+    }
+    val workAreaStroke = if (prerenderReady) Color(0xFF7EC898) else MaterialTheme.colorScheme.primary
     val labelStyle = TextStyle(fontSize = 10.sp, color = labelColor)
 
     Canvas(modifier = Modifier.fillMaxSize()) {
+        workArea?.let { area ->
+            val leftX = (centerX + (area.startMs.toLong() - playheadMs) * pxPerMs).coerceIn(0f, size.width)
+            val rightX = (centerX + (area.endMs.toLong() - playheadMs) * pxPerMs).coerceIn(0f, size.width)
+            if (rightX > leftX) {
+                drawRect(
+                    color = workAreaColor,
+                    topLeft = Offset(leftX, 0f),
+                    size = Size(rightX - leftX, size.height),
+                )
+                drawLine(
+                    color = workAreaStroke,
+                    start = Offset(leftX, 1.dp.toPx()),
+                    end = Offset(rightX, 1.dp.toPx()),
+                    strokeWidth = 2.dp.toPx(),
+                )
+            }
+        }
         val visibleStartMs = ((playheadMs - (centerX / pxPerMs)).toLong()).coerceAtLeast(0L)
         val visibleEndMs = (playheadMs + ((size.width - centerX) / pxPerMs)).toLong().coerceAtLeast(0L)
 
