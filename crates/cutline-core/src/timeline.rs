@@ -4,7 +4,8 @@ use uuid::Uuid;
 
 use crate::error::CoreError;
 use crate::models::{
-    MediaAsset, MediaKind, Project, TimelineClip, TrackKind, MAX_CLIP_SPEED, MIN_CLIP_SPEED,
+    MediaAsset, MediaKind, Project, TimelineClip, Track, TrackKind, MAX_CLIP_SPEED,
+    MAX_EDIT_CLIP_SPEED, MIN_CLIP_SPEED, MIN_EDIT_CLIP_SPEED,
 };
 use crate::project::now_epoch_ms;
 
@@ -51,11 +52,19 @@ pub struct EditFeedback {
     pub actual_start_ms: u64,
 }
 
+#[derive(Debug, Clone)]
+struct PendingGesture {
+    snapshot: Project,
+    prev_redo: Vec<Project>,
+    committed_to_undo: bool,
+}
+
 /// Undo/redo snapshot history holding up to [`MAX_HISTORY_STEPS`] states.
 #[derive(Debug, Clone, Default)]
 pub struct ProjectHistory {
     undo_stack: VecDeque<Project>,
     redo_stack: Vec<Project>,
+    pending_gesture: Option<PendingGesture>,
 }
 
 impl ProjectHistory {
@@ -66,6 +75,7 @@ impl ProjectHistory {
 
     /// Saves a pre-mutation project snapshot and clears the redo stack.
     pub fn push_snapshot(&mut self, snapshot: Project) {
+        self.pending_gesture = None;
         self.redo_stack.clear();
         if self.undo_stack.len() >= MAX_HISTORY_STEPS {
             self.undo_stack.pop_front();
@@ -73,8 +83,45 @@ impl ProjectHistory {
         self.undo_stack.push_back(snapshot);
     }
 
+    /// Starts a multi-step gesture transaction (drag/trim) whose intermediate moves collapse into one Undo step.
+    pub fn begin_gesture(&mut self, current: Project) {
+        self.pending_gesture = Some(PendingGesture {
+            snapshot: current,
+            prev_redo: self.redo_stack.clone(),
+            committed_to_undo: false,
+        });
+    }
+
+    /// Commits the pending gesture's initial snapshot to the Undo stack once a mutation actually occurs.
+    pub fn ensure_gesture_committed(&mut self) {
+        if let Some(gesture) = self.pending_gesture.as_mut() {
+            if !gesture.committed_to_undo {
+                self.redo_stack.clear();
+                if self.undo_stack.len() >= MAX_HISTORY_STEPS {
+                    self.undo_stack.pop_front();
+                }
+                self.undo_stack.push_back(gesture.snapshot.clone());
+                gesture.committed_to_undo = true;
+            }
+        }
+    }
+
+    /// Rolls back `current` to the snapshot captured in [`Self::begin_gesture`].
+    pub fn cancel_gesture(&mut self, current: &mut Project) -> bool {
+        let Some(gesture) = self.pending_gesture.take() else {
+            return false;
+        };
+        if gesture.committed_to_undo {
+            self.undo_stack.pop_back();
+            self.redo_stack = gesture.prev_redo;
+        }
+        *current = gesture.snapshot;
+        true
+    }
+
     /// Restores the previous snapshot, pushing `current` onto the redo stack.
     pub fn undo(&mut self, current: &mut Project) -> bool {
+        self.pending_gesture = None;
         let Some(previous) = self.undo_stack.pop_back() else {
             return false;
         };
@@ -85,6 +132,7 @@ impl ProjectHistory {
 
     /// Re-applies the most recently undone snapshot.
     pub fn redo(&mut self, current: &mut Project) -> bool {
+        self.pending_gesture = None;
         let Some(next) = self.redo_stack.pop() else {
             return false;
         };
@@ -117,8 +165,15 @@ pub fn frame_duration_ms(fps: u32) -> u64 {
     (1000.0 / fps.max(1) as f64).round().max(1.0) as u64
 }
 
-/// Snaps `raw_ms` to the closest target within `threshold_ms`.
+/// Snaps `raw_ms` to the closest target within `threshold_ms` (disabled when `threshold_ms == 0`).
 pub fn snap_time(raw_ms: u64, targets: &[SnapTarget], threshold_ms: u64) -> SnapResult {
+    if threshold_ms == 0 {
+        return SnapResult {
+            time_ms: raw_ms,
+            snapped_to: None,
+        };
+    }
+
     let mut best: Option<(u64, SnapTarget)> = None;
 
     for &target in targets {
@@ -145,6 +200,7 @@ pub fn snap_time(raw_ms: u64, targets: &[SnapTarget], threshold_ms: u64) -> Snap
 }
 
 /// Registers a media asset on the project and returns its generated UUID.
+#[allow(clippy::too_many_arguments)]
 pub fn add_media_asset(
     project: &mut Project,
     kind: MediaKind,
@@ -154,6 +210,7 @@ pub fn add_media_asset(
     width: Option<u32>,
     height: Option<u32>,
     fps: Option<f32>,
+    waveform_peaks: Vec<f32>,
 ) -> String {
     let id = Uuid::new_v4().to_string();
     project.assets.push(MediaAsset {
@@ -166,9 +223,70 @@ pub fn add_media_asset(
         width,
         height,
         fps,
+        waveform_peaks,
     });
     project.meta.updated_at_ms = now_epoch_ms();
     id
+}
+
+/// Updates cached waveform peaks on an existing [`MediaAsset`].
+pub fn set_asset_waveform_peaks(
+    project: &mut Project,
+    asset_id: &str,
+    waveform_peaks: Vec<f32>,
+) -> Result<(), CoreError> {
+    let asset = project
+        .assets
+        .iter_mut()
+        .find(|a| a.id == asset_id)
+        .ok_or_else(|| CoreError::AssetNotFound(asset_id.to_string()))?;
+    asset.waveform_peaks = waveform_peaks;
+    project.meta.updated_at_ms = now_epoch_ms();
+    Ok(())
+}
+
+/// Appends a new Video or Audio track grouped with existing tracks of the same kind.
+pub fn add_track(project: &mut Project, kind: TrackKind) -> String {
+    let count = project.tracks.iter().filter(|t| t.kind == kind).count();
+    let name = match kind {
+        TrackKind::Video => format!("Video {}", count + 1),
+        TrackKind::Audio => format!("Audio {}", count + 1),
+    };
+    let id = Uuid::new_v4().to_string();
+    let track = Track {
+        id: id.clone(),
+        kind,
+        name,
+        muted: false,
+        locked: false,
+        clips: Vec::new(),
+    };
+
+    let insert_idx = project
+        .tracks
+        .iter()
+        .rposition(|t| t.kind == kind)
+        .map(|idx| idx + 1)
+        .unwrap_or_else(|| match kind {
+            TrackKind::Video => 0,
+            TrackKind::Audio => project.tracks.len(),
+        });
+    project.tracks.insert(insert_idx, track);
+    project.meta.updated_at_ms = now_epoch_ms();
+    id
+}
+
+/// Toggles the mute flag on a track and returns the updated state.
+pub fn toggle_track_mute(project: &mut Project, track_id: &str) -> Result<bool, CoreError> {
+    let track = project
+        .tracks
+        .iter_mut()
+        .find(|t| t.id == track_id)
+        .ok_or_else(|| CoreError::TrackNotFound(track_id.to_string()))?;
+    track.muted = !track.muted;
+    let muted = track.muted;
+    project.meta.updated_at_ms = now_epoch_ms();
+    Ok(muted)
 }
 
 /// Adds a new clip to `track_id`, shifting past collisions if `requested_start_ms` overlaps.
@@ -489,6 +607,79 @@ pub fn delete_clip(project: &mut Project, clip_id: &str) -> Result<(), CoreError
     }
 
     project.tracks[track_idx].clips.remove(clip_idx);
+    project.meta.updated_at_ms = now_epoch_ms();
+    Ok(())
+}
+
+/// Duplicates `clip_id` immediately after the original without overlapping subsequent clips.
+pub fn duplicate_clip(project: &mut Project, clip_id: &str) -> Result<String, CoreError> {
+    let (track_idx, clip_idx) = find_clip_location(project, clip_id)?;
+    if project.tracks[track_idx].locked {
+        return Err(CoreError::TrackLocked(project.tracks[track_idx].id.clone()));
+    }
+
+    let track = &mut project.tracks[track_idx];
+    track.clips.sort_by_key(|c| c.timeline_start_ms);
+
+    let orig_idx = track
+        .clips
+        .iter()
+        .position(|c| c.id == clip_id)
+        .unwrap_or(clip_idx);
+    let original = track.clips[orig_idx].clone();
+    let duration_ms = original.timeline_duration_ms();
+    let desired_start = original.timeline_end_ms();
+    let actual_start = resolve_forward_collision(&track.clips, desired_start, duration_ms);
+
+    let new_id = Uuid::new_v4().to_string();
+    let duplicate = TimelineClip {
+        id: new_id.clone(),
+        asset_id: original.asset_id,
+        timeline_start_ms: actual_start,
+        source_in_ms: original.source_in_ms,
+        source_out_ms: original.source_out_ms,
+        speed: original.speed,
+        transition_in: None,
+        effects: original.effects,
+    };
+
+    track.clips.push(duplicate);
+    track.clips.sort_by_key(|c| c.timeline_start_ms);
+    project.meta.updated_at_ms = now_epoch_ms();
+    Ok(new_id)
+}
+
+/// Updates clip playback speed (`0.25..=4.0`) and ripples subsequent clips forward if needed to avoid overlap.
+pub fn set_clip_speed(project: &mut Project, clip_id: &str, speed: f32) -> Result<(), CoreError> {
+    if !speed.is_finite() || !(MIN_EDIT_CLIP_SPEED..=MAX_EDIT_CLIP_SPEED).contains(&speed) {
+        return Err(CoreError::InvalidClipSpeed(speed));
+    }
+
+    let (track_idx, _) = find_clip_location(project, clip_id)?;
+    if project.tracks[track_idx].locked {
+        return Err(CoreError::TrackLocked(project.tracks[track_idx].id.clone()));
+    }
+
+    let track = &mut project.tracks[track_idx];
+    track.clips.sort_by_key(|c| c.timeline_start_ms);
+
+    let clip_idx = track
+        .clips
+        .iter()
+        .position(|c| c.id == clip_id)
+        .ok_or_else(|| CoreError::ClipNotFound(clip_id.to_string()))?;
+
+    track.clips[clip_idx].speed = speed;
+    let mut prev_end = track.clips[clip_idx].timeline_end_ms();
+
+    // Push subsequent clips on the same track right only as far as needed to prevent overlap.
+    for next in track.clips.iter_mut().skip(clip_idx + 1) {
+        if next.timeline_start_ms < prev_end {
+            next.timeline_start_ms = prev_end;
+        }
+        prev_end = next.timeline_end_ms();
+    }
+
     project.meta.updated_at_ms = now_epoch_ms();
     Ok(())
 }

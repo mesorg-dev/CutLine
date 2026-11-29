@@ -10,16 +10,17 @@ pub use models::{
     Resolution, ResolutionPreset, ResolutionPresetSpec, TimelineClip, Track, TrackKind,
     TransitionRef, VideoCodec, DEFAULT_AUDIO_BITRATE_KBPS, DEFAULT_BEAT_MIN_INTERVAL_MS,
     DEFAULT_BEAT_SENSITIVITY, DEFAULT_PROXY_KEYFRAME_INTERVAL_MS, MAX_CLIP_SPEED, MAX_DIMENSION,
-    MAX_FPS, MIN_CLIP_SPEED, MIN_DIMENSION, MIN_FPS,
+    MAX_EDIT_CLIP_SPEED, MAX_FPS, MIN_CLIP_SPEED, MIN_DIMENSION, MIN_EDIT_CLIP_SPEED, MIN_FPS,
 };
 pub use project::{
     core_version, create_project, deserialize_project, recommended_bitrate_kbps,
     serialize_project, validate_project_params,
 };
 pub use timeline::{
-    add_clip_to_track, add_media_asset, delete_clip, frame_duration_ms, move_clip,
-    quantize_to_frame, snap_time, split_clip, total_timeline_duration_ms, trim_clip, EditFeedback,
-    ProjectHistory, SnapResult, SnapTarget, TrimEdge, MAX_HISTORY_STEPS,
+    add_clip_to_track, add_media_asset, add_track, delete_clip, duplicate_clip, frame_duration_ms,
+    move_clip, quantize_to_frame, set_asset_waveform_peaks, set_clip_speed, snap_time, split_clip,
+    toggle_track_mute, total_timeline_duration_ms, trim_clip, EditFeedback, ProjectHistory,
+    SnapResult, SnapTarget, TrimEdge, MAX_HISTORY_STEPS,
 };
 
 #[cfg(test)]
@@ -46,6 +47,7 @@ mod tests {
             Some(1080),
             Some(1920),
             Some(30.0),
+            Vec::new(),
         );
         let audio_asset = add_media_asset(
             &mut project,
@@ -56,6 +58,7 @@ mod tests {
             None,
             None,
             None,
+            vec![0.2, 0.9, 0.4],
         );
 
         (project, video_asset, audio_asset)
@@ -510,5 +513,112 @@ mod tests {
 
         assert!(history.redo(&mut project));
         assert_eq!(project.tracks[0].clips.len(), 2);
+    }
+
+    #[test]
+    fn gesture_transaction_collapses_moves_and_supports_cancel() {
+        let (mut project, video_asset, _) = test_project_with_video_and_audio_assets();
+        let video_track_id = project.tracks[0].id.clone();
+
+        let clip_id = add_clip_to_track(
+            &mut project,
+            &video_track_id,
+            &video_asset,
+            Some(500),
+            0,
+            2000,
+            1.0,
+        )
+        .unwrap();
+
+        let mut history = ProjectHistory::new();
+        history.begin_gesture(project.clone());
+        for pos in [700, 900, 1200, 1600] {
+            history.ensure_gesture_committed();
+            move_clip(&mut project, &clip_id, &video_track_id, pos, 0, None).unwrap();
+        }
+        assert_eq!(project.tracks[0].clips[0].timeline_start_ms, 1600);
+        assert!(history.can_undo());
+
+        // One undo reverts the entire drag sequence back to 500ms.
+        assert!(history.undo(&mut project));
+        assert_eq!(project.tracks[0].clips[0].timeline_start_ms, 500);
+        assert!(!history.can_undo());
+
+        // Gesture cancellation rolls back without leaving an undo step.
+        history.begin_gesture(project.clone());
+        history.ensure_gesture_committed();
+        move_clip(&mut project, &clip_id, &video_track_id, 2400, 0, None).unwrap();
+        assert_eq!(project.tracks[0].clips[0].timeline_start_ms, 2400);
+        assert!(history.cancel_gesture(&mut project));
+        assert_eq!(project.tracks[0].clips[0].timeline_start_ms, 500);
+        assert!(!history.can_undo());
+    }
+
+    #[test]
+    fn duplicate_clip_and_set_clip_speed_avoid_collisions() {
+        let (mut project, video_asset, _) = test_project_with_video_and_audio_assets();
+        let video_track_id = project.tracks[0].id.clone();
+
+        let c1 = add_clip_to_track(
+            &mut project,
+            &video_track_id,
+            &video_asset,
+            Some(0),
+            0,
+            2000,
+            1.0,
+        )
+        .unwrap();
+        let c2 = add_clip_to_track(
+            &mut project,
+            &video_track_id,
+            &video_asset,
+            Some(2500),
+            0,
+            1000,
+            1.0,
+        )
+        .unwrap();
+
+        // Duplicate c1 [0..2000]: 2000..4000 overlaps c2 [2500..3500], so duplicate shifts cleanly after c2.
+        let dup_id = duplicate_clip(&mut project, &c1).unwrap();
+        let dup = project.tracks[0].clips.iter().find(|c| c.id == dup_id).unwrap();
+        assert_eq!(dup.timeline_start_ms, 3500);
+        assert_eq!(dup.timeline_duration_ms(), 2000);
+
+        // Slowing c1 to 0.5x doubles duration from 2000ms to 4000ms and shifts c2 & dup without overlap.
+        set_clip_speed(&mut project, &c1, 0.5).unwrap();
+        let clips = &project.tracks[0].clips;
+        assert_eq!(clips[0].id, c1);
+        assert_eq!(clips[0].timeline_duration_ms(), 4000);
+        assert!(clips[0].timeline_end_ms() <= clips[1].timeline_start_ms);
+        assert_eq!(clips[1].id, c2);
+        assert!(clips[1].timeline_end_ms() <= clips[2].timeline_start_ms);
+
+        assert!(matches!(
+            set_clip_speed(&mut project, &c1, 0.1),
+            Err(CoreError::InvalidClipSpeed(_))
+        ));
+        assert!(matches!(
+            set_clip_speed(&mut project, &c1, 5.0),
+            Err(CoreError::InvalidClipSpeed(_))
+        ));
+    }
+
+    #[test]
+    fn add_track_and_toggle_mute_work() {
+        let (mut project, _, _) = test_project_with_video_and_audio_assets();
+        let v2 = add_track(&mut project, TrackKind::Video);
+        let a2 = add_track(&mut project, TrackKind::Audio);
+
+        assert_eq!(project.tracks.len(), 4);
+        assert_eq!(project.tracks[1].id, v2);
+        assert_eq!(project.tracks[1].name, "Video 2");
+        assert_eq!(project.tracks[3].id, a2);
+        assert_eq!(project.tracks[3].name, "Audio 2");
+
+        assert!(toggle_track_mute(&mut project, &a2).unwrap());
+        assert!(!toggle_track_mute(&mut project, &a2).unwrap());
     }
 }

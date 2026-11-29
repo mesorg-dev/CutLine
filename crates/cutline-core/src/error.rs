@@ -51,7 +51,7 @@ pub enum CoreError {
         asset_duration_ms: u64,
     },
 
-    #[error("Clip speed ({0}) must be within 0.1..=8.0")]
+    #[error("Clip speed ({0}) must be within 0.25..=4.0")]
     InvalidClipSpeed(f32),
 
     #[error("Split timestamp {split_at_ms}ms must fall strictly inside the clip")]

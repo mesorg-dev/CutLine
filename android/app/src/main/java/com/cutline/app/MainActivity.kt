@@ -2,7 +2,6 @@ package com.cutline.app
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.Composable
@@ -12,7 +11,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import com.cutline.app.data.ProjectRepository
-import com.cutline.app.ui.screens.EditorPlaceholderScreen
+import com.cutline.app.ui.screens.EditorScreen
 import com.cutline.app.ui.screens.NewProjectSheet
 import com.cutline.app.ui.screens.ProjectsScreen
 import com.cutline.app.ui.theme.CutlineTheme
@@ -45,11 +44,7 @@ private fun CutlineApp() {
 
     val opened = activeProject
     if (opened != null) {
-        BackHandler {
-            activeProject = null
-            projects = repository.loadProjects()
-        }
-        EditorPlaceholderScreen(
+        EditorScreen(
             projectId = opened.id,
             repository = repository,
             onBack = {

@@ -11,6 +11,8 @@ pub const DEFAULT_PROXY_KEYFRAME_INTERVAL_MS: u32 = 500;
 pub const DEFAULT_AUDIO_BITRATE_KBPS: u32 = 192;
 pub const MIN_CLIP_SPEED: f32 = 0.1;
 pub const MAX_CLIP_SPEED: f32 = 8.0;
+pub const MIN_EDIT_CLIP_SPEED: f32 = 0.25;
+pub const MAX_EDIT_CLIP_SPEED: f32 = 4.0;
 pub const DEFAULT_BEAT_SENSITIVITY: f32 = 0.55;
 pub const DEFAULT_BEAT_MIN_INTERVAL_MS: u64 = 180;
 
@@ -241,6 +243,8 @@ pub struct MediaAsset {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub fps: Option<f32>,
+    #[serde(default)]
+    pub waveform_peaks: Vec<f32>,
 }
 
 /// Named sub-clip slice carved from a longer source asset (used by Slicer).

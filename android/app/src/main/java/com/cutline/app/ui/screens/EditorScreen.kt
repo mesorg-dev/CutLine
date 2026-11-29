@@ -1,0 +1,1059 @@
+package com.cutline.app.ui.screens
+
+import android.graphics.SurfaceTexture
+import android.net.Uri
+import android.view.Surface
+import android.view.TextureView
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.Redo
+import androidx.compose.material.icons.automirrored.outlined.Undo
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Audiotrack
+import androidx.compose.material.icons.outlined.ChevronLeft
+import androidx.compose.material.icons.outlined.ChevronRight
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.ContentCut
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.FilterCenterFocus
+import androidx.compose.material.icons.outlined.GraphicEq
+import androidx.compose.material.icons.outlined.Layers
+import androidx.compose.material.icons.outlined.Pause
+import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.Speed
+import androidx.compose.material.icons.outlined.Videocam
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.cutline.app.data.ProjectRepository
+import com.cutline.app.media.MediaImporter
+import com.cutline.app.media.ThumbnailCache
+import com.cutline.app.playback.TimelinePlaybackController
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import uniffi.cutline_ffi.EditorSession
+import uniffi.cutline_ffi.FfiBeatFocus
+import uniffi.cutline_ffi.FfiException
+import uniffi.cutline_ffi.FfiMediaKind
+import uniffi.cutline_ffi.FfiTimelineClip
+import uniffi.cutline_ffi.FfiTimelineSnapshot
+import uniffi.cutline_ffi.FfiTrackKind
+import java.util.Locale
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun EditorScreen(
+    projectId: String,
+    repository: ProjectRepository,
+    onBack: () -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    val sessionResult = remember(projectId) { repository.openSession(projectId) }
+    val session = sessionResult.getOrNull()
+
+    if (session == null) {
+        SessionErrorScreen(
+            errorMessage = sessionResult.exceptionOrNull()?.message ?: "Не удалось открыть проект",
+            onBack = onBack,
+        )
+        return
+    }
+
+    val mediaImporter = remember(context) { MediaImporter(context.applicationContext) }
+    val thumbnailCache = remember { ThumbnailCache() }
+    val playbackController = remember(session) { TimelinePlaybackController(scope) }
+
+    var snapshot by remember(session) { mutableStateOf(session.getSnapshot()) }
+    var selectedClipId by remember { mutableStateOf<String?>(null) }
+    var snapEnabled by remember { mutableStateOf(true) }
+    var beatFocus by remember { mutableStateOf(FfiBeatFocus.BASS) }
+
+    var isImporting by remember { mutableStateOf(false) }
+    var isAnalyzingBeats by remember { mutableStateOf(false) }
+    var beatError by remember { mutableStateOf<String?>(null) }
+
+    var showBeatSheet by remember { mutableStateOf(false) }
+    var showExportSheet by remember { mutableStateOf(false) }
+    var showSpeedDialog by remember { mutableStateOf(false) }
+    var showTrackMenu by remember { mutableStateOf(false) }
+
+    val playheadMs by playbackController.playheadMs.collectAsState()
+    val isPlaying by playbackController.isPlaying.collectAsState()
+    val previewBitmap by playbackController.previewBitmap.collectAsState()
+    val hasActiveVideo by playbackController.hasActiveVideo.collectAsState()
+    val videoSurfaceReady by playbackController.videoSurfaceReady.collectAsState()
+
+    LaunchedEffect(snapshot) {
+        playbackController.updateSnapshot(snapshot)
+        if (selectedClipId != null &&
+            snapshot.tracks.none { track -> track.clips.any { it.id == selectedClipId } }
+        ) {
+            selectedClipId = null
+        }
+    }
+
+    DisposableEffect(session) {
+        onDispose {
+            playbackController.release()
+            thumbnailCache.clear()
+            session.close()
+        }
+    }
+
+    fun autosaveAsync() {
+        val jsonResult = runCatching { session.exportJson() }
+        jsonResult.onSuccess { json ->
+            scope.launch(Dispatchers.IO) {
+                repository.saveProjectJson(projectId, json)
+            }
+        }
+    }
+
+    fun refreshSnapshot(saveAfter: Boolean = false) {
+        snapshot = session.getSnapshot()
+        if (saveAfter) {
+            autosaveAsync()
+        }
+    }
+
+    fun showError(err: Throwable) {
+        val msg = when (err) {
+            is FfiException.Validation -> err.reason
+            is FfiException.Serialization -> err.reason
+            is FfiException.Audio -> err.reason
+            else -> err.message ?: "Ошибка операции"
+        }
+        scope.launch {
+            snackbarHostState.showSnackbar(msg)
+        }
+    }
+
+    fun handleBackWithAutosave() {
+        playbackController.pause()
+        runCatching {
+            val json = session.exportJson()
+            repository.saveProjectJson(projectId, json)
+        }
+        onBack()
+    }
+
+    BackHandler {
+        handleBackWithAutosave()
+    }
+
+    fun importUri(uri: Uri, kind: FfiMediaKind) {
+        playbackController.pause()
+        scope.launch {
+            isImporting = true
+            val imported = withContext(Dispatchers.IO) {
+                mediaImporter.importMedia(projectId, uri, kind, beatFocus)
+            }
+            isImporting = false
+
+            imported
+                .onSuccess { media ->
+                    runCatching {
+                        val assetId = session.addMediaAsset(
+                            kind = media.kind,
+                            displayName = media.displayName,
+                            sourcePath = media.localPath,
+                            durationMs = media.durationMs,
+                            width = media.width,
+                            height = media.height,
+                            fps = media.fps,
+                            waveformPeaks = media.waveformPeaks,
+                        )
+                        val targetKind = if (media.kind == FfiMediaKind.VIDEO) {
+                            FfiTrackKind.VIDEO
+                        } else {
+                            FfiTrackKind.AUDIO
+                        }
+                        val currentSnap = session.getSnapshot()
+                        val targetTrackId = currentSnap.tracks
+                            .firstOrNull { it.kind == targetKind }
+                            ?.id
+                            ?: session.addTrack(targetKind)
+
+                        val clipId = session.addClip(
+                            trackId = targetTrackId,
+                            assetId = assetId,
+                            requestedStartMs = null,
+                            sourceInMs = 0uL,
+                            sourceOutMs = media.durationMs,
+                            speed = 1.0f,
+                        )
+
+                        val analysis = media.audioAnalysis
+                        if (analysis != null && currentSnap.activeBeats.isEmpty()) {
+                            session.setBeatAnalysis(
+                                sourceAssetId = assetId,
+                                estimatedBpm = analysis.estimatedBpm,
+                                rawBeats = analysis.rawBeats,
+                            )
+                        }
+
+                        selectedClipId = clipId
+                        refreshSnapshot(saveAfter = true)
+                    }.onFailure { err ->
+                        showError(err)
+                    }
+                }
+                .onFailure { err ->
+                    showError(err)
+                }
+        }
+    }
+
+    val videoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            importUri(uri, FfiMediaKind.VIDEO)
+        }
+    }
+
+    val audioPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            importUri(uri, FfiMediaKind.AUDIO)
+        }
+    }
+
+    val selectedClip: FfiTimelineClip? = remember(snapshot, selectedClipId) {
+        if (selectedClipId == null) null
+        else snapshot.tracks.firstNotNullOfOrNull { track ->
+            track.clips.firstOrNull { it.id == selectedClipId }
+        }
+    }
+
+    val canSplitAtPlayhead = remember(selectedClip, playheadMs, snapshot.meta.fps) {
+        val clip = selectedClip ?: return@remember false
+        val frameMs = (1000.0 / snapshot.meta.fps.toDouble().coerceAtLeast(1.0)).toLong().coerceAtLeast(1L)
+        val start = clip.timelineStartMs.toLong()
+        val end = start + clip.timelineDurationMs.toLong()
+        playheadMs >= start + frameMs && playheadMs <= end - frameMs
+    }
+
+    val audioAssets = remember(snapshot.assets) {
+        snapshot.assets.filter { it.kind == FfiMediaKind.AUDIO }
+    }
+
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+        topBar = {
+            Column {
+                TopAppBar(
+                    navigationIcon = {
+                        IconButton(onClick = { handleBackWithAutosave() }) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
+                                contentDescription = "Назад",
+                            )
+                        }
+                    },
+                    title = {
+                        Column {
+                            Text(
+                                text = snapshot.meta.name,
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = "${snapshot.meta.width}×${snapshot.meta.height} · ${snapshot.meta.fps} FPS",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    },
+                    actions = {
+                        IconButton(
+                            onClick = {
+                                playbackController.pause()
+                                if (session.undo()) {
+                                    refreshSnapshot(saveAfter = true)
+                                }
+                            },
+                            enabled = snapshot.canUndo,
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Outlined.Undo,
+                                contentDescription = "Отменить",
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                playbackController.pause()
+                                if (session.redo()) {
+                                    refreshSnapshot(saveAfter = true)
+                                }
+                            },
+                            enabled = snapshot.canRedo,
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Outlined.Redo,
+                                contentDescription = "Повторить",
+                            )
+                        }
+                        IconButton(onClick = { showBeatSheet = true }) {
+                            Icon(
+                                imageVector = Icons.Outlined.GraphicEq,
+                                contentDescription = "Настройки битов",
+                            )
+                        }
+                        TextButton(
+                            onClick = {
+                                playbackController.pause()
+                                showExportSheet = true
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp),
+                        ) {
+                            Text(
+                                text = "Экспорт",
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.background,
+                    ),
+                )
+                if (isImporting) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                } else {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                }
+            }
+        },
+        bottomBar = {
+            EditorBottomToolbar(
+                selectedClip = selectedClip,
+                canSplit = canSplitAtPlayhead,
+                showTrackMenu = showTrackMenu,
+                onDismissTrackMenu = { showTrackMenu = false },
+                onAddVideo = { videoPicker.launch(arrayOf("video/*")) },
+                onAddAudio = { audioPicker.launch(arrayOf("audio/*")) },
+                onOpenTrackMenu = { showTrackMenu = true },
+                onAddTrack = { kind ->
+                    showTrackMenu = false
+                    session.addTrack(kind)
+                    refreshSnapshot(saveAfter = true)
+                },
+                onOpenBeats = { showBeatSheet = true },
+                onSplitClip = {
+                    val clip = selectedClip ?: return@EditorBottomToolbar
+                    playbackController.pause()
+                    runCatching {
+                        val parts = session.splitClip(clip.id, playheadMs.toULong())
+                        selectedClipId = parts.lastOrNull()
+                        refreshSnapshot(saveAfter = true)
+                    }.onFailure { showError(it) }
+                },
+                onOpenSpeed = { showSpeedDialog = true },
+                onDuplicateClip = {
+                    val clip = selectedClip ?: return@EditorBottomToolbar
+                    playbackController.pause()
+                    runCatching {
+                        val copyId = session.duplicateClip(clip.id)
+                        selectedClipId = copyId
+                        refreshSnapshot(saveAfter = true)
+                    }.onFailure { showError(it) }
+                },
+                onDeleteClip = {
+                    val clip = selectedClip ?: return@EditorBottomToolbar
+                    playbackController.pause()
+                    runCatching {
+                        session.deleteClip(clip.id)
+                        selectedClipId = null
+                        refreshSnapshot(saveAfter = true)
+                    }.onFailure { showError(it) }
+                },
+            )
+        },
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding),
+        ) {
+            // 1. Preview Area (~38% height)
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(0.38f)
+                    .background(MaterialTheme.colorScheme.surfaceContainerLowest)
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+            ) {
+                val aspectRatio = (snapshot.meta.width.toFloat() / snapshot.meta.height.toFloat().coerceAtLeast(1f))
+                    .coerceIn(0.25f, 4.0f)
+
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .aspectRatio(aspectRatio, matchHeightConstraintsFirst = true)
+                        .background(Color.Black, RoundedCornerShape(8.dp))
+                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(8.dp)),
+                ) {
+                    if (hasActiveVideo) {
+                        AndroidView(
+                            factory = { ctx ->
+                                TextureView(ctx).apply {
+                                    isOpaque = false
+                                    surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                        private var surface: Surface? = null
+                                        override fun onSurfaceTextureAvailable(
+                                            st: SurfaceTexture,
+                                            w: Int,
+                                            h: Int,
+                                        ) {
+                                            val created = Surface(st)
+                                            surface = created
+                                            playbackController.attachVideoSurface(created)
+                                        }
+
+                                        override fun onSurfaceTextureSizeChanged(
+                                            st: SurfaceTexture,
+                                            w: Int,
+                                            h: Int,
+                                        ) = Unit
+
+                                        override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                            playbackController.detachVideoSurface()
+                                            surface?.release()
+                                            surface = null
+                                            return true
+                                        }
+
+                                        override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+                                    }
+                                }
+                            },
+                            modifier = Modifier.fillMaxSize(),
+                        )
+
+                        val bmp = previewBitmap
+                        if ((!isPlaying || !videoSurfaceReady) && bmp != null) {
+                            Image(
+                                bitmap = bmp.asImageBitmap(),
+                                contentDescription = null,
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 2. Compact Transport Bar
+            TransportBar(
+                playheadMs = playheadMs,
+                totalDurationMs = snapshot.totalDurationMs.toLong(),
+                fps = snapshot.meta.fps,
+                isPlaying = isPlaying,
+                snapEnabled = snapEnabled,
+                onStepBack = { playbackController.stepFrames(-1) },
+                onTogglePlay = { playbackController.togglePlayPause() },
+                onStepForward = { playbackController.stepFrames(1) },
+                onToggleSnap = { snapEnabled = !snapEnabled },
+            )
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            // 3. Multi-track Interactive Timeline (~62% height)
+            TimelineView(
+                snapshot = snapshot,
+                playheadMs = playheadMs,
+                selectedClipId = selectedClipId,
+                snapEnabled = snapEnabled,
+                thumbnailCache = thumbnailCache,
+                onScrubStart = { playbackController.pause() },
+                onScrubTo = { ms -> playbackController.seekTo(ms) },
+                onSelectClip = { clipId -> selectedClipId = clipId },
+                onToggleTrackMute = { trackId ->
+                    runCatching {
+                        session.toggleTrackMute(trackId)
+                        refreshSnapshot(saveAfter = true)
+                    }.onFailure { showError(it) }
+                },
+                onBeginGesture = {
+                    playbackController.pause()
+                    session.beginGesture()
+                },
+                onMoveClip = { clipId, targetTrackId, reqStartMs, thresholdMs ->
+                    runCatching {
+                        val fb = session.moveClip(
+                            clipId = clipId,
+                            targetTrackId = targetTrackId,
+                            requestedStartMs = reqStartMs,
+                            snapThresholdMs = thresholdMs,
+                            playheadMs = playheadMs.toULong(),
+                            recordHistory = false,
+                        )
+                        refreshSnapshot(saveAfter = false)
+                        fb
+                    }.getOrNull()
+                },
+                onTrimClip = { clipId, edge, reqMs, thresholdMs ->
+                    runCatching {
+                        val fb = session.trimClip(
+                            clipId = clipId,
+                            edge = edge,
+                            requestedMs = reqMs,
+                            snapThresholdMs = thresholdMs,
+                            playheadMs = playheadMs.toULong(),
+                            recordHistory = false,
+                        )
+                        refreshSnapshot(saveAfter = false)
+                        fb
+                    }.getOrNull()
+                },
+                onEndGesture = {
+                    refreshSnapshot(saveAfter = true)
+                },
+                onCancelGesture = {
+                    session.cancelGesture()
+                    refreshSnapshot(saveAfter = false)
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(0.62f),
+            )
+        }
+    }
+
+    if (showBeatSheet) {
+        val targetAsset = audioAssets.firstOrNull { it.id == snapshot.beatSourceAssetId }
+            ?: audioAssets.firstOrNull()
+
+        BeatSettingsSheet(
+            beatFocus = beatFocus,
+            sensitivity = snapshot.beatSensitivity,
+            minIntervalMs = snapshot.beatMinIntervalMs,
+            estimatedBpm = snapshot.estimatedBpm,
+            activeBeatCount = snapshot.activeBeats.size,
+            hasAudioAsset = targetAsset != null,
+            isAnalyzing = isAnalyzingBeats,
+            errorMessage = beatError,
+            onFocusChange = { nextFocus ->
+                beatFocus = nextFocus
+                if (targetAsset != null) {
+                    scope.launch {
+                        isAnalyzingBeats = true
+                        beatError = null
+                        val res = withContext(Dispatchers.IO) {
+                            mediaImporter.reanalyzeAudio(
+                                sourcePath = targetAsset.sourcePath,
+                                focus = nextFocus,
+                            )
+                        }
+                        isAnalyzingBeats = false
+                        res.onSuccess { analysis ->
+                            runCatching {
+                                session.setAssetWaveformPeaks(targetAsset.id, analysis.waveformPeaks)
+                                session.setBeatAnalysis(
+                                    sourceAssetId = targetAsset.id,
+                                    estimatedBpm = analysis.estimatedBpm,
+                                    rawBeats = analysis.rawBeats,
+                                )
+                                refreshSnapshot(saveAfter = true)
+                            }.onFailure { err -> beatError = err.message }
+                        }.onFailure { err ->
+                            beatError = err.message ?: "Ошибка анализа аудио"
+                        }
+                    }
+                }
+            },
+            onSensitivityChange = { next ->
+                session.setBeatSensitivity(next)
+                refreshSnapshot(saveAfter = false)
+            },
+            onSensitivityChangeFinished = { autosaveAsync() },
+            onMinIntervalChange = { nextMs ->
+                session.setBeatMinInterval(nextMs)
+                refreshSnapshot(saveAfter = false)
+            },
+            onMinIntervalChangeFinished = { autosaveAsync() },
+            onDismiss = {
+                beatError = null
+                showBeatSheet = false
+            },
+        )
+    }
+
+    if (showExportSheet) {
+        ExportConfigSheet(
+            meta = snapshot.meta,
+            initialConfig = snapshot.exportConfig,
+            onApplyConfig = { newConfig ->
+                session.setExportConfig(newConfig)
+                refreshSnapshot(saveAfter = true)
+                showExportSheet = false
+            },
+            onDismiss = { showExportSheet = false },
+        )
+    }
+
+    if (showSpeedDialog && selectedClip != null) {
+        ClipSpeedDialog(
+            initialSpeed = selectedClip.speed,
+            onConfirm = { newSpeed ->
+                showSpeedDialog = false
+                playbackController.pause()
+                runCatching {
+                    session.setClipSpeed(selectedClip.id, newSpeed)
+                    refreshSnapshot(saveAfter = true)
+                }.onFailure { showError(it) }
+            },
+            onDismiss = { showSpeedDialog = false },
+        )
+    }
+}
+
+@Composable
+private fun TransportBar(
+    playheadMs: Long,
+    totalDurationMs: Long,
+    fps: UInt,
+    isPlaying: Boolean,
+    snapEnabled: Boolean,
+    onStepBack: () -> Unit,
+    onTogglePlay: () -> Unit,
+    onStepForward: () -> Unit,
+    onToggleSnap: () -> Unit,
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+        ) {
+            Column {
+                Text(
+                    text = formatTimecode(playheadMs, fps),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = "/ ${formatTimecode(totalDurationMs, fps)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Surface(
+                    onClick = onStepBack,
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.ChevronLeft,
+                            contentDescription = "Назад на 1 кадр",
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = "1к",
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    }
+                }
+
+                Surface(
+                    onClick = onTogglePlay,
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (isPlaying) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
+                            contentDescription = if (isPlaying) "Пауза" else "Воспроизведение",
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+
+                Surface(
+                    onClick = onStepForward,
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                    ) {
+                        Text(
+                            text = "1к",
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                        Icon(
+                            imageVector = Icons.Outlined.ChevronRight,
+                            contentDescription = "Вперёд на 1 кадр",
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+            }
+
+            Surface(
+                onClick = onToggleSnap,
+                shape = RoundedCornerShape(8.dp),
+                color = if (snapEnabled) {
+                    MaterialTheme.colorScheme.primaryContainer
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainer
+                },
+                border = BorderStroke(
+                    1.dp,
+                    if (snapEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                ),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.FilterCenterFocus,
+                        contentDescription = "Магнит",
+                        tint = if (snapEnabled) {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        modifier = Modifier.size(15.dp),
+                    )
+                    Text(
+                        text = if (snapEnabled) "Snap" else "Off",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (snapEnabled) {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EditorBottomToolbar(
+    selectedClip: FfiTimelineClip?,
+    canSplit: Boolean,
+    showTrackMenu: Boolean,
+    onDismissTrackMenu: () -> Unit,
+    onAddVideo: () -> Unit,
+    onAddAudio: () -> Unit,
+    onOpenTrackMenu: () -> Unit,
+    onAddTrack: (FfiTrackKind) -> Unit,
+    onOpenBeats: () -> Unit,
+    onSplitClip: () -> Unit,
+    onOpenSpeed: () -> Unit,
+    onDuplicateClip: () -> Unit,
+    onDeleteClip: () -> Unit,
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding(),
+    ) {
+        Column {
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Row(
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+            ) {
+                if (selectedClip == null) {
+                    ToolbarActionItem(
+                        icon = Icons.Outlined.Videocam,
+                        label = "+ Видео",
+                        onClick = onAddVideo,
+                        modifier = Modifier.weight(1f),
+                    )
+                    ToolbarActionItem(
+                        icon = Icons.Outlined.Audiotrack,
+                        label = "+ Аудио",
+                        onClick = onAddAudio,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Box(modifier = Modifier.weight(1f)) {
+                        ToolbarActionItem(
+                            icon = Icons.Outlined.Layers,
+                            label = "+ Дорожка",
+                            onClick = onOpenTrackMenu,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        DropdownMenu(
+                            expanded = showTrackMenu,
+                            onDismissRequest = onDismissTrackMenu,
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Видеодорожка") },
+                                onClick = { onAddTrack(FfiTrackKind.VIDEO) },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Аудиодорожка") },
+                                onClick = { onAddTrack(FfiTrackKind.AUDIO) },
+                            )
+                        }
+                    }
+                    ToolbarActionItem(
+                        icon = Icons.Outlined.GraphicEq,
+                        label = "Биты",
+                        onClick = onOpenBeats,
+                        modifier = Modifier.weight(1f),
+                    )
+                } else {
+                    ToolbarActionItem(
+                        icon = Icons.Outlined.ContentCut,
+                        label = "Разрезать",
+                        enabled = canSplit,
+                        onClick = onSplitClip,
+                        modifier = Modifier.weight(1f),
+                    )
+                    ToolbarActionItem(
+                        icon = Icons.Outlined.Speed,
+                        label = "Скорость",
+                        onClick = onOpenSpeed,
+                        modifier = Modifier.weight(1f),
+                    )
+                    ToolbarActionItem(
+                        icon = Icons.Outlined.ContentCopy,
+                        label = "Дублировать",
+                        onClick = onDuplicateClip,
+                        modifier = Modifier.weight(1f),
+                    )
+                    ToolbarActionItem(
+                        icon = Icons.Outlined.DeleteOutline,
+                        label = "Удалить",
+                        tint = MaterialTheme.colorScheme.error,
+                        onClick = onDeleteClip,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ToolbarActionItem(
+    icon: ImageVector,
+    label: String,
+    enabled: Boolean = true,
+    tint: Color = MaterialTheme.colorScheme.onSurface,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val effectiveTint = if (enabled) tint else tint.copy(alpha = 0.35f)
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+        modifier = modifier
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(vertical = 4.dp),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = effectiveTint,
+            modifier = Modifier.size(20.dp),
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = effectiveTint,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun ClipSpeedDialog(
+    initialSpeed: Float,
+    onConfirm: (Float) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var speed by remember(initialSpeed) {
+        mutableFloatStateOf(initialSpeed.coerceIn(0.25f, 4.0f))
+    }
+    val presets = listOf(0.5f, 1.0f, 1.5f, 2.0f)
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        title = { Text("Скорость клипа") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    text = String.format(Locale.US, "%.2fx", speed),
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                Slider(
+                    value = speed,
+                    onValueChange = { speed = (it * 20f).toInt() / 20f },
+                    valueRange = 0.25f..4.0f,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    presets.forEach { p ->
+                        FilterChip(
+                            selected = kotlin.math.abs(speed - p) < 0.03f,
+                            onClick = { speed = p },
+                            label = { Text("${p}x") },
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onConfirm(speed.coerceIn(0.25f, 4.0f)) }) {
+                Text("Применить")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Отмена")
+            }
+        },
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SessionErrorScreen(
+    errorMessage: String,
+    onBack: () -> Unit,
+) {
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        topBar = {
+            TopAppBar(
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
+                            contentDescription = "Назад",
+                        )
+                    }
+                },
+                title = { Text("Ошибка проекта") },
+            )
+        },
+    ) { innerPadding ->
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .padding(24.dp),
+        ) {
+            Text(
+                text = errorMessage,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+    }
+}
+
+private fun formatTimecode(ms: Long, fps: UInt): String {
+    val safeMs = ms.coerceAtLeast(0L)
+    val totalSeconds = safeMs / 1000L
+    val minutes = totalSeconds / 60L
+    val seconds = totalSeconds % 60L
+    val safeFps = fps.toLong().coerceAtLeast(1L)
+    val frame = ((safeMs % 1000L) * safeFps) / 1000L
+    return String.format(Locale.US, "%02d:%02d.%02d", minutes, seconds, frame)
+}

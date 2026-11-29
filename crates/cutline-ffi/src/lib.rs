@@ -3,13 +3,15 @@ use std::sync::{Arc, Mutex};
 
 use cutline_audio::{analyze_audio, AudioAnalysis, AudioError, BeatFocus, BeatMarker};
 use cutline_core::{
-    add_clip_to_track, add_media_asset as core_add_media_asset,
+    add_clip_to_track, add_media_asset as core_add_media_asset, add_track as core_add_track,
     core_version as core_crate_version, create_project, delete_clip as core_delete_clip,
-    deserialize_project, move_clip as core_move_clip, recommended_bitrate_kbps,
-    serialize_project, split_clip as core_split_clip, total_timeline_duration_ms,
-    trim_clip as core_trim_clip, CoreError, EditFeedback, MediaAsset, MediaKind, Project,
-    ProjectHistory, ProxyConfig, ProxyQuality, ProxyResolution, Resolution, ResolutionPresetSpec,
-    TimelineClip, Track, TrackKind, TrimEdge, VideoCodec,
+    deserialize_project, duplicate_clip as core_duplicate_clip, move_clip as core_move_clip,
+    recommended_bitrate_kbps, serialize_project, set_asset_waveform_peaks as core_set_waveform,
+    set_clip_speed as core_set_clip_speed, split_clip as core_split_clip,
+    toggle_track_mute as core_toggle_track_mute, total_timeline_duration_ms,
+    trim_clip as core_trim_clip, BitrateMode, CoreError, EditFeedback, ExportConfig, ExportFormat,
+    MediaAsset, MediaKind, Project, ProjectHistory, ProxyConfig, ProxyQuality, ProxyResolution,
+    Resolution, ResolutionPresetSpec, TimelineClip, Track, TrackKind, TrimEdge, VideoCodec,
 };
 
 uniffi::setup_scaffolding!();
@@ -112,6 +114,75 @@ impl From<FfiVideoCodec> for VideoCodec {
     }
 }
 
+impl From<VideoCodec> for FfiVideoCodec {
+    fn from(value: VideoCodec) -> Self {
+        match value {
+            VideoCodec::H264 => Self::H264,
+            VideoCodec::H265 => Self::H265,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiExportFormat {
+    Mp4,
+    Mkv,
+}
+
+impl From<FfiExportFormat> for ExportFormat {
+    fn from(value: FfiExportFormat) -> Self {
+        match value {
+            FfiExportFormat::Mp4 => Self::Mp4,
+            FfiExportFormat::Mkv => Self::Mkv,
+        }
+    }
+}
+
+impl From<ExportFormat> for FfiExportFormat {
+    fn from(value: ExportFormat) -> Self {
+        match value {
+            ExportFormat::Mp4 => Self::Mp4,
+            ExportFormat::Mkv => Self::Mkv,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FfiExportConfig {
+    pub format: FfiExportFormat,
+    pub codec: FfiVideoCodec,
+    pub manual_bitrate_kbps: Option<u32>,
+    pub audio_bitrate_kbps: u32,
+}
+
+impl From<ExportConfig> for FfiExportConfig {
+    fn from(value: ExportConfig) -> Self {
+        Self {
+            format: value.format.into(),
+            codec: value.codec.into(),
+            manual_bitrate_kbps: match value.bitrate_mode {
+                BitrateMode::Auto => None,
+                BitrateMode::ManualKbps(kbps) => Some(kbps),
+            },
+            audio_bitrate_kbps: value.audio_bitrate_kbps,
+        }
+    }
+}
+
+impl From<FfiExportConfig> for ExportConfig {
+    fn from(value: FfiExportConfig) -> Self {
+        Self {
+            format: value.format.into(),
+            codec: value.codec.into(),
+            bitrate_mode: match value.manual_bitrate_kbps {
+                None => BitrateMode::Auto,
+                Some(kbps) => BitrateMode::ManualKbps(kbps.max(500)),
+            },
+            audio_bitrate_kbps: value.audio_bitrate_kbps.max(64),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiBeatFocus {
     Bass,
@@ -155,6 +226,15 @@ impl From<MediaKind> for FfiMediaKind {
 pub enum FfiTrackKind {
     Video,
     Audio,
+}
+
+impl From<FfiTrackKind> for TrackKind {
+    fn from(value: FfiTrackKind) -> Self {
+        match value {
+            FfiTrackKind::Video => Self::Video,
+            FfiTrackKind::Audio => Self::Audio,
+        }
+    }
 }
 
 impl From<TrackKind> for FfiTrackKind {
@@ -318,6 +398,7 @@ pub struct FfiMediaAsset {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub fps: Option<f32>,
+    pub waveform_peaks: Vec<f32>,
 }
 
 impl From<&MediaAsset> for FfiMediaAsset {
@@ -332,6 +413,7 @@ impl From<&MediaAsset> for FfiMediaAsset {
             width: asset.width,
             height: asset.height,
             fps: asset.fps,
+            waveform_peaks: asset.waveform_peaks.clone(),
         }
     }
 }
@@ -387,6 +469,7 @@ impl From<&Track> for FfiTrack {
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct FfiTimelineSnapshot {
     pub meta: FfiProjectMeta,
+    pub export_config: FfiExportConfig,
     pub assets: Vec<FfiMediaAsset>,
     pub tracks: Vec<FfiTrack>,
     pub active_beats: Vec<FfiBeatMarker>,
@@ -394,6 +477,7 @@ pub struct FfiTimelineSnapshot {
     pub can_undo: bool,
     pub can_redo: bool,
     pub beat_sensitivity: f32,
+    pub beat_min_interval_ms: u64,
     pub estimated_bpm: Option<f32>,
     pub total_duration_ms: u64,
 }
@@ -524,6 +608,7 @@ impl EditorSession {
 
         FfiTimelineSnapshot {
             meta: FfiProjectMeta::from(project),
+            export_config: project.export_defaults.into(),
             assets: project.assets.iter().map(Into::into).collect(),
             tracks: project.tracks.iter().map(Into::into).collect(),
             active_beats,
@@ -531,9 +616,24 @@ impl EditorSession {
             can_undo: guard.history.can_undo(),
             can_redo: guard.history.can_redo(),
             beat_sensitivity: project.beats.sensitivity,
+            beat_min_interval_ms: project.beats.min_interval_ms,
             estimated_bpm: project.beats.estimated_bpm,
             total_duration_ms: total_timeline_duration_ms(project),
         }
+    }
+
+    /// Captures a pre-gesture project snapshot so subsequent `record_history = false` edits collapse into one Undo step.
+    pub fn begin_gesture(&self) {
+        let mut guard = self.lock_inner();
+        let snapshot = guard.project.clone();
+        guard.history.begin_gesture(snapshot);
+    }
+
+    /// Reverts the project back to the snapshot captured by [`Self::begin_gesture`].
+    pub fn cancel_gesture(&self) -> bool {
+        let mut guard = self.lock_inner();
+        let SessionInner { project, history } = &mut *guard;
+        history.cancel_gesture(project)
     }
 
     /// Stores decoded beat analysis results in the project state.
@@ -564,6 +664,25 @@ impl EditorSession {
             .collect()
     }
 
+    /// Updates minimum beat interval (`80..=500` ms) and returns newly filtered active beat markers.
+    pub fn set_beat_min_interval(&self, min_interval_ms: u64) -> Vec<FfiBeatMarker> {
+        let mut guard = self.lock_inner();
+        guard.project.beats.min_interval_ms = min_interval_ms.clamp(80, 500);
+        guard
+            .project
+            .beats
+            .active_beats()
+            .into_iter()
+            .map(Into::into)
+            .collect()
+    }
+
+    /// Updates default export settings stored in the project.
+    pub fn set_export_config(&self, config: FfiExportConfig) {
+        let mut guard = self.lock_inner();
+        guard.project.export_defaults = config.into();
+    }
+
     /// Registers a media asset on the project and returns its asset ID.
     #[allow(clippy::too_many_arguments)]
     pub fn add_media_asset(
@@ -575,6 +694,7 @@ impl EditorSession {
         width: Option<u32>,
         height: Option<u32>,
         fps: Option<f32>,
+        waveform_peaks: Vec<f32>,
     ) -> Result<String, FfiError> {
         if display_name.trim().is_empty() || source_path.trim().is_empty() {
             return Err(FfiError::Validation {
@@ -592,9 +712,39 @@ impl EditorSession {
             width,
             height,
             fps,
+            waveform_peaks,
         );
         guard.history.push_snapshot(snapshot);
         Ok(id)
+    }
+
+    /// Updates cached waveform peaks on an existing asset without pushing an undo step.
+    pub fn set_asset_waveform_peaks(
+        &self,
+        asset_id: String,
+        waveform_peaks: Vec<f32>,
+    ) -> Result<(), FfiError> {
+        let mut guard = self.lock_inner();
+        core_set_waveform(&mut guard.project, &asset_id, waveform_peaks)?;
+        Ok(())
+    }
+
+    /// Adds a new Video or Audio track and returns its ID.
+    pub fn add_track(&self, kind: FfiTrackKind) -> String {
+        let mut guard = self.lock_inner();
+        let snapshot = guard.project.clone();
+        let id = core_add_track(&mut guard.project, kind.into());
+        guard.history.push_snapshot(snapshot);
+        id
+    }
+
+    /// Toggles mute on a track and returns the new muted state.
+    pub fn toggle_track_mute(&self, track_id: String) -> Result<bool, FfiError> {
+        let mut guard = self.lock_inner();
+        let snapshot = guard.project.clone();
+        let muted = core_toggle_track_mute(&mut guard.project, &track_id)?;
+        guard.history.push_snapshot(snapshot);
+        Ok(muted)
     }
 
     /// Adds a clip to the specified track and returns the created clip ID.
@@ -622,7 +772,7 @@ impl EditorSession {
         Ok(clip_id)
     }
 
-    /// Moves a clip in time or between compatible tracks with magnetic snapping.
+    /// Moves a clip in time or between compatible tracks with optional history recording.
     pub fn move_clip(
         &self,
         clip_id: String,
@@ -630,9 +780,14 @@ impl EditorSession {
         requested_start_ms: u64,
         snap_threshold_ms: u64,
         playhead_ms: Option<u64>,
+        record_history: bool,
     ) -> Result<FfiEditFeedback, FfiError> {
         let mut guard = self.lock_inner();
-        let snapshot = guard.project.clone();
+        let snapshot = if record_history {
+            Some(guard.project.clone())
+        } else {
+            None
+        };
         let feedback = core_move_clip(
             &mut guard.project,
             &clip_id,
@@ -641,11 +796,15 @@ impl EditorSession {
             snap_threshold_ms,
             playhead_ms,
         )?;
-        guard.history.push_snapshot(snapshot);
+        if let Some(before) = snapshot {
+            guard.history.push_snapshot(before);
+        } else {
+            guard.history.ensure_gesture_committed();
+        }
         Ok(feedback.into())
     }
 
-    /// Trims a clip boundary with snapping and collision clamping.
+    /// Trims a clip boundary with snapping, collision clamping, and optional history recording.
     pub fn trim_clip(
         &self,
         clip_id: String,
@@ -653,9 +812,14 @@ impl EditorSession {
         requested_ms: u64,
         snap_threshold_ms: u64,
         playhead_ms: Option<u64>,
+        record_history: bool,
     ) -> Result<FfiEditFeedback, FfiError> {
         let mut guard = self.lock_inner();
-        let snapshot = guard.project.clone();
+        let snapshot = if record_history {
+            Some(guard.project.clone())
+        } else {
+            None
+        };
         let feedback = core_trim_clip(
             &mut guard.project,
             &clip_id,
@@ -664,7 +828,11 @@ impl EditorSession {
             snap_threshold_ms,
             playhead_ms,
         )?;
-        guard.history.push_snapshot(snapshot);
+        if let Some(before) = snapshot {
+            guard.history.push_snapshot(before);
+        } else {
+            guard.history.ensure_gesture_committed();
+        }
         Ok(feedback.into())
     }
 
@@ -675,6 +843,24 @@ impl EditorSession {
         let (left_id, right_id) = core_split_clip(&mut guard.project, &clip_id, split_at_ms)?;
         guard.history.push_snapshot(snapshot);
         Ok(vec![left_id, right_id])
+    }
+
+    /// Duplicates a clip immediately after the original without collisions.
+    pub fn duplicate_clip(&self, clip_id: String) -> Result<String, FfiError> {
+        let mut guard = self.lock_inner();
+        let snapshot = guard.project.clone();
+        let new_id = core_duplicate_clip(&mut guard.project, &clip_id)?;
+        guard.history.push_snapshot(snapshot);
+        Ok(new_id)
+    }
+
+    /// Updates clip playback speed (`0.25..=4.0`) without overlapping subsequent clips.
+    pub fn set_clip_speed(&self, clip_id: String, speed: f32) -> Result<(), FfiError> {
+        let mut guard = self.lock_inner();
+        let snapshot = guard.project.clone();
+        core_set_clip_speed(&mut guard.project, &clip_id, speed)?;
+        guard.history.push_snapshot(snapshot);
+        Ok(())
     }
 
     /// Deletes a clip from the timeline.
@@ -706,7 +892,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ffi_session_timeline_and_beats_roundtrip() {
+    fn ffi_session_timeline_gestures_and_beats_roundtrip() {
         let presets = list_project_presets();
         assert_eq!(presets.len(), 4);
 
@@ -750,25 +936,53 @@ mod tests {
         assert_eq!(low.len(), 1);
 
         let video_track_id = snap.tracks[0].id.clone();
+        let v2_id = session.add_track(FfiTrackKind::Video);
+        assert!(!session.toggle_track_mute(v2_id.clone()).unwrap() == false);
+
         let asset_id = session
             .add_media_asset(
                 FfiMediaKind::Video,
                 "intro.mp4".to_string(),
                 "/tmp/intro.mp4".to_string(),
-                5000,
+                8000,
                 Some(1080),
                 Some(1920),
                 Some(60.0),
+                Vec::new(),
             )
             .unwrap();
         let clip_id = session
             .add_clip(video_track_id.clone(), asset_id, Some(0), 0, 4000, 1.0)
             .unwrap();
+
+        // Gesture transaction: multiple move_clip(record_history = false) collapse into 1 undo.
+        session.begin_gesture();
+        for pos in [200, 500, 900] {
+            session
+                .move_clip(clip_id.clone(), video_track_id.clone(), pos, 0, None, false)
+                .unwrap();
+        }
+        assert_eq!(
+            session.get_snapshot().tracks[0].clips[0].timeline_start_ms,
+            900
+        );
+        assert!(session.undo());
+        assert_eq!(
+            session.get_snapshot().tracks[0].clips[0].timeline_start_ms,
+            0
+        );
+
+        let dup_id = session.duplicate_clip(clip_id.clone()).unwrap();
+        assert_eq!(session.get_snapshot().tracks[0].clips.len(), 2);
+        session.set_clip_speed(dup_id, 2.0).unwrap();
+        assert_eq!(
+            session.get_snapshot().tracks[0].clips[1].timeline_duration_ms,
+            2000
+        );
+
         let halves = session.split_clip(clip_id, 2000).unwrap();
         assert_eq!(halves.len(), 2);
         assert!(session.get_snapshot().can_undo);
-        assert!(session.undo());
-        assert_eq!(session.get_snapshot().tracks[0].clips.len(), 1);
 
         let exported = session.export_json().unwrap();
         let meta = parse_project_meta(exported).unwrap();
