@@ -1,3 +1,6 @@
+use std::collections::BTreeMap;
+
+use cutline_audio::{filter_beats, BeatMarker};
 use serde::{Deserialize, Serialize};
 
 pub const MIN_DIMENSION: u32 = 256;
@@ -6,6 +9,10 @@ pub const MIN_FPS: u32 = 15;
 pub const MAX_FPS: u32 = 120;
 pub const DEFAULT_PROXY_KEYFRAME_INTERVAL_MS: u32 = 500;
 pub const DEFAULT_AUDIO_BITRATE_KBPS: u32 = 192;
+pub const MIN_CLIP_SPEED: f32 = 0.1;
+pub const MAX_CLIP_SPEED: f32 = 8.0;
+pub const DEFAULT_BEAT_SENSITIVITY: f32 = 0.55;
+pub const DEFAULT_BEAT_MIN_INTERVAL_MS: u64 = 180;
 
 /// Video frame dimensions in pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,9 +222,165 @@ pub struct ProjectMeta {
     pub updated_at_ms: u64,
 }
 
-/// Root Cutline project document.
+/// Media category for imported project assets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaKind {
+    Video,
+    Audio,
+}
+
+/// Imported source media asset registered in a project.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MediaAsset {
+    pub id: String,
+    pub kind: MediaKind,
+    pub display_name: String,
+    pub source_path: String,
+    pub proxy_path: Option<String>,
+    pub duration_ms: u64,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub fps: Option<f32>,
+}
+
+/// Named sub-clip slice carved from a longer source asset (used by Slicer).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipSegment {
+    pub id: String,
+    pub asset_id: String,
+    pub name: String,
+    pub source_in_ms: u64,
+    pub source_out_ms: u64,
+}
+
+/// Timeline track category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrackKind {
+    Video,
+    Audio,
+}
+
+/// Effect instance attached to a clip (prepared for shader pipeline).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EffectInstance {
+    pub id: String,
+    pub effect_id: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub params: BTreeMap<String, f32>,
+}
+
+/// Incoming transition attached to a clip (prepared for shader pipeline).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TransitionRef {
+    pub transition_id: String,
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub params: BTreeMap<String, f32>,
+}
+
+/// Placed clip on a timeline track.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimelineClip {
+    pub id: String,
+    pub asset_id: String,
+    pub timeline_start_ms: u64,
+    pub source_in_ms: u64,
+    pub source_out_ms: u64,
+    #[serde(default = "default_clip_speed")]
+    pub speed: f32,
+    #[serde(default)]
+    pub transition_in: Option<TransitionRef>,
+    #[serde(default)]
+    pub effects: Vec<EffectInstance>,
+}
+
+const fn default_clip_speed() -> f32 {
+    1.0
+}
+
+impl TimelineClip {
+    /// Returns the playback duration of this clip on the timeline in milliseconds.
+    pub fn timeline_duration_ms(&self) -> u64 {
+        let source_span = self.source_out_ms.saturating_sub(self.source_in_ms);
+        let speed = self.speed.clamp(MIN_CLIP_SPEED, MAX_CLIP_SPEED) as f64;
+        ((source_span as f64) / speed).round().max(1.0) as u64
+    }
+
+    /// Returns the exclusive timeline end timestamp (`timeline_start_ms + timeline_duration_ms`).
+    pub fn timeline_end_ms(&self) -> u64 {
+        self.timeline_start_ms
+            .saturating_add(self.timeline_duration_ms())
+    }
+}
+
+/// Ordered track holding non-overlapping clips.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Track {
+    pub id: String,
+    pub kind: TrackKind,
+    pub name: String,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub clips: Vec<TimelineClip>,
+}
+
+/// Stored beat detection candidates and active filter parameters.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BeatTrackState {
+    #[serde(default)]
+    pub source_asset_id: Option<String>,
+    #[serde(default)]
+    pub estimated_bpm: Option<f32>,
+    #[serde(default = "default_beat_sensitivity")]
+    pub sensitivity: f32,
+    #[serde(default = "default_beat_min_interval_ms")]
+    pub min_interval_ms: u64,
+    #[serde(default)]
+    pub raw_beats: Vec<BeatMarker>,
+}
+
+const fn default_beat_sensitivity() -> f32 {
+    DEFAULT_BEAT_SENSITIVITY
+}
+
+const fn default_beat_min_interval_ms() -> u64 {
+    DEFAULT_BEAT_MIN_INTERVAL_MS
+}
+
+impl Default for BeatTrackState {
+    fn default() -> Self {
+        Self {
+            source_asset_id: None,
+            estimated_bpm: None,
+            sensitivity: DEFAULT_BEAT_SENSITIVITY,
+            min_interval_ms: DEFAULT_BEAT_MIN_INTERVAL_MS,
+            raw_beats: Vec::new(),
+        }
+    }
+}
+
+impl BeatTrackState {
+    /// Returns beat markers filtered by current sensitivity and minimum spacing.
+    pub fn active_beats(&self) -> Vec<BeatMarker> {
+        filter_beats(&self.raw_beats, self.sensitivity, self.min_interval_ms)
+    }
+}
+
+/// Root Cutline project document.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project {
     pub meta: ProjectMeta,
     pub export_defaults: ExportConfig,
+    #[serde(default)]
+    pub assets: Vec<MediaAsset>,
+    #[serde(default)]
+    pub segments: Vec<ClipSegment>,
+    #[serde(default)]
+    pub tracks: Vec<Track>,
+    #[serde(default)]
+    pub beats: BeatTrackState,
 }

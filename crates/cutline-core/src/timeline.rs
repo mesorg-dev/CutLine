@@ -1,0 +1,613 @@
+use std::collections::VecDeque;
+
+use uuid::Uuid;
+
+use crate::error::CoreError;
+use crate::models::{
+    MediaAsset, MediaKind, Project, TimelineClip, TrackKind, MAX_CLIP_SPEED, MIN_CLIP_SPEED,
+};
+use crate::project::now_epoch_ms;
+
+pub const MAX_HISTORY_STEPS: usize = 50;
+
+/// Magnetic snap target on the timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapTarget {
+    Beat(u64),
+    ClipEdge(u64),
+    Playhead(u64),
+    TimelineStart,
+}
+
+impl SnapTarget {
+    /// Returns the timeline timestamp represented by this snap target.
+    pub const fn time_ms(&self) -> u64 {
+        match *self {
+            Self::Beat(ms) | Self::ClipEdge(ms) | Self::Playhead(ms) => ms,
+            Self::TimelineStart => 0,
+        }
+    }
+}
+
+/// Output of snapping a raw timeline timestamp against candidate targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapResult {
+    pub time_ms: u64,
+    pub snapped_to: Option<SnapTarget>,
+}
+
+/// Which boundary of a clip is being trimmed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrimEdge {
+    Start,
+    End,
+}
+
+/// Feedback returned by move and trim operations so the UI can trigger haptics or snap guides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EditFeedback {
+    pub snapped: bool,
+    pub snap_time_ms: Option<u64>,
+    pub actual_start_ms: u64,
+}
+
+/// Undo/redo snapshot history holding up to [`MAX_HISTORY_STEPS`] states.
+#[derive(Debug, Clone, Default)]
+pub struct ProjectHistory {
+    undo_stack: VecDeque<Project>,
+    redo_stack: Vec<Project>,
+}
+
+impl ProjectHistory {
+    /// Creates an empty project edit history.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Saves a pre-mutation project snapshot and clears the redo stack.
+    pub fn push_snapshot(&mut self, snapshot: Project) {
+        self.redo_stack.clear();
+        if self.undo_stack.len() >= MAX_HISTORY_STEPS {
+            self.undo_stack.pop_front();
+        }
+        self.undo_stack.push_back(snapshot);
+    }
+
+    /// Restores the previous snapshot, pushing `current` onto the redo stack.
+    pub fn undo(&mut self, current: &mut Project) -> bool {
+        let Some(previous) = self.undo_stack.pop_back() else {
+            return false;
+        };
+        let redo_snapshot = std::mem::replace(current, previous);
+        self.redo_stack.push(redo_snapshot);
+        true
+    }
+
+    /// Re-applies the most recently undone snapshot.
+    pub fn redo(&mut self, current: &mut Project) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        let undo_snapshot = std::mem::replace(current, next);
+        if self.undo_stack.len() >= MAX_HISTORY_STEPS {
+            self.undo_stack.pop_front();
+        }
+        self.undo_stack.push_back(undo_snapshot);
+        true
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+}
+
+/// Rounds a timestamp in milliseconds to the nearest frame boundary for the given FPS.
+pub fn quantize_to_frame(ms: u64, fps: u32) -> u64 {
+    let safe_fps = fps.max(1) as f64;
+    let frame_idx = ((ms as f64 * safe_fps) / 1000.0).round();
+    ((frame_idx * 1000.0) / safe_fps).round() as u64
+}
+
+/// Duration of a single frame in milliseconds (at least 1 ms).
+pub fn frame_duration_ms(fps: u32) -> u64 {
+    (1000.0 / fps.max(1) as f64).round().max(1.0) as u64
+}
+
+/// Snaps `raw_ms` to the closest target within `threshold_ms`.
+pub fn snap_time(raw_ms: u64, targets: &[SnapTarget], threshold_ms: u64) -> SnapResult {
+    let mut best: Option<(u64, SnapTarget)> = None;
+
+    for &target in targets {
+        let dist = raw_ms.abs_diff(target.time_ms());
+        if dist <= threshold_ms {
+            match best {
+                None => best = Some((dist, target)),
+                Some((best_dist, _)) if dist < best_dist => best = Some((dist, target)),
+                _ => {}
+            }
+        }
+    }
+
+    match best {
+        Some((_, target)) => SnapResult {
+            time_ms: target.time_ms(),
+            snapped_to: Some(target),
+        },
+        None => SnapResult {
+            time_ms: raw_ms,
+            snapped_to: None,
+        },
+    }
+}
+
+/// Registers a media asset on the project and returns its generated UUID.
+pub fn add_media_asset(
+    project: &mut Project,
+    kind: MediaKind,
+    display_name: impl Into<String>,
+    source_path: impl Into<String>,
+    duration_ms: u64,
+    width: Option<u32>,
+    height: Option<u32>,
+    fps: Option<f32>,
+) -> String {
+    let id = Uuid::new_v4().to_string();
+    project.assets.push(MediaAsset {
+        id: id.clone(),
+        kind,
+        display_name: display_name.into(),
+        source_path: source_path.into(),
+        proxy_path: None,
+        duration_ms: duration_ms.max(1),
+        width,
+        height,
+        fps,
+    });
+    project.meta.updated_at_ms = now_epoch_ms();
+    id
+}
+
+/// Adds a new clip to `track_id`, shifting past collisions if `requested_start_ms` overlaps.
+pub fn add_clip_to_track(
+    project: &mut Project,
+    track_id: &str,
+    asset_id: &str,
+    requested_start_ms: Option<u64>,
+    source_in_ms: u64,
+    source_out_ms: u64,
+    speed: f32,
+) -> Result<String, CoreError> {
+    if !speed.is_finite() || !(MIN_CLIP_SPEED..=MAX_CLIP_SPEED).contains(&speed) {
+        return Err(CoreError::InvalidClipSpeed(speed));
+    }
+
+    let asset = project
+        .assets
+        .iter()
+        .find(|a| a.id == asset_id)
+        .cloned()
+        .ok_or_else(|| CoreError::AssetNotFound(asset_id.to_string()))?;
+
+    if source_out_ms <= source_in_ms || source_out_ms > asset.duration_ms {
+        return Err(CoreError::InvalidSourceRange {
+            source_in_ms,
+            source_out_ms,
+            asset_duration_ms: asset.duration_ms,
+        });
+    }
+
+    let track = project
+        .tracks
+        .iter_mut()
+        .find(|t| t.id == track_id)
+        .ok_or_else(|| CoreError::TrackNotFound(track_id.to_string()))?;
+
+    if track.locked {
+        return Err(CoreError::TrackLocked(track_id.to_string()));
+    }
+
+    if !is_kind_compatible(asset.kind, track.kind) {
+        return Err(CoreError::IncompatibleTrackKind {
+            track_id: track_id.to_string(),
+        });
+    }
+
+    track.clips.sort_by_key(|c| c.timeline_start_ms);
+
+    let clip_id = Uuid::new_v4().to_string();
+    let mut clip = TimelineClip {
+        id: clip_id.clone(),
+        asset_id: asset_id.to_string(),
+        timeline_start_ms: 0,
+        source_in_ms,
+        source_out_ms,
+        speed,
+        transition_in: None,
+        effects: Vec::new(),
+    };
+    let duration_ms = clip.timeline_duration_ms();
+
+    let start_ms = match requested_start_ms {
+        None => track
+            .clips
+            .iter()
+            .map(TimelineClip::timeline_end_ms)
+            .max()
+            .unwrap_or(0),
+        Some(req) => resolve_forward_collision(&track.clips, req, duration_ms),
+    };
+
+    clip.timeline_start_ms = start_ms;
+    track.clips.push(clip);
+    track.clips.sort_by_key(|c| c.timeline_start_ms);
+    project.meta.updated_at_ms = now_epoch_ms();
+
+    Ok(clip_id)
+}
+
+/// Moves a clip in time and optionally across compatible tracks with magnetic snapping and collision clamping.
+pub fn move_clip(
+    project: &mut Project,
+    clip_id: &str,
+    target_track_id: &str,
+    requested_start_ms: u64,
+    snap_threshold_ms: u64,
+    playhead_ms: Option<u64>,
+) -> Result<EditFeedback, CoreError> {
+    let (src_track_idx, clip_idx) = find_clip_location(project, clip_id)?;
+    let target_track_idx = project
+        .tracks
+        .iter()
+        .position(|t| t.id == target_track_id)
+        .ok_or_else(|| CoreError::TrackNotFound(target_track_id.to_string()))?;
+
+    let src_track = &project.tracks[src_track_idx];
+    let target_track = &project.tracks[target_track_idx];
+
+    if src_track.locked {
+        return Err(CoreError::TrackLocked(src_track.id.clone()));
+    }
+    if target_track.locked {
+        return Err(CoreError::TrackLocked(target_track.id.clone()));
+    }
+    if src_track.kind != target_track.kind {
+        return Err(CoreError::IncompatibleTrackKind {
+            track_id: target_track.id.clone(),
+        });
+    }
+
+    let targets = collect_snap_targets(project, Some(clip_id), None, playhead_ms);
+    let snap_res = snap_time(requested_start_ms, &targets, snap_threshold_ms);
+
+    let clip_duration = project.tracks[src_track_idx].clips[clip_idx].timeline_duration_ms();
+    let other_clips: Vec<TimelineClip> = project.tracks[target_track_idx]
+        .clips
+        .iter()
+        .filter(|c| c.id != clip_id)
+        .cloned()
+        .collect();
+
+    let actual_start_ms =
+        find_nearest_non_overlapping_start(&other_clips, snap_res.time_ms, clip_duration);
+
+    let mut moved_clip = project.tracks[src_track_idx].clips.remove(clip_idx);
+    moved_clip.timeline_start_ms = actual_start_ms;
+    project.tracks[target_track_idx].clips.push(moved_clip);
+    project.tracks[target_track_idx]
+        .clips
+        .sort_by_key(|c| c.timeline_start_ms);
+    project.meta.updated_at_ms = now_epoch_ms();
+
+    let snapped = snap_res.snapped_to.is_some() && actual_start_ms == snap_res.time_ms;
+    Ok(EditFeedback {
+        snapped,
+        snap_time_ms: if snapped { Some(actual_start_ms) } else { None },
+        actual_start_ms,
+    })
+}
+
+/// Trims the start or end edge of a clip while respecting source bounds, neighbors, 1-frame minimum, and snapping.
+pub fn trim_clip(
+    project: &mut Project,
+    clip_id: &str,
+    edge: TrimEdge,
+    requested_ms: u64,
+    snap_threshold_ms: u64,
+    playhead_ms: Option<u64>,
+) -> Result<EditFeedback, CoreError> {
+    let (track_idx, clip_idx) = find_clip_location(project, clip_id)?;
+    if project.tracks[track_idx].locked {
+        return Err(CoreError::TrackLocked(project.tracks[track_idx].id.clone()));
+    }
+
+    let min_duration_ms = frame_duration_ms(project.meta.fps);
+    let clip_snapshot = project.tracks[track_idx].clips[clip_idx].clone();
+    let asset_duration_ms = project
+        .assets
+        .iter()
+        .find(|a| a.id == clip_snapshot.asset_id)
+        .map(|a| a.duration_ms)
+        .ok_or_else(|| CoreError::AssetNotFound(clip_snapshot.asset_id.clone()))?;
+
+    let speed = clip_snapshot
+        .speed
+        .clamp(MIN_CLIP_SPEED, MAX_CLIP_SPEED) as f64;
+    let old_start = clip_snapshot.timeline_start_ms;
+    let old_end = clip_snapshot.timeline_end_ms();
+
+    let mut sorted_others: Vec<TimelineClip> = project.tracks[track_idx]
+        .clips
+        .iter()
+        .filter(|c| c.id != clip_id)
+        .cloned()
+        .collect();
+    sorted_others.sort_by_key(|c| c.timeline_start_ms);
+
+    let left_neighbor_end = sorted_others
+        .iter()
+        .filter(|c| c.timeline_end_ms() <= old_start)
+        .map(TimelineClip::timeline_end_ms)
+        .max()
+        .unwrap_or(0);
+
+    let right_neighbor_start = sorted_others
+        .iter()
+        .filter(|c| c.timeline_start_ms >= old_end)
+        .map(|c| c.timeline_start_ms)
+        .min()
+        .unwrap_or(u64::MAX);
+
+    let targets = collect_snap_targets(project, None, Some((clip_id, edge)), playhead_ms);
+    let snap_res = snap_time(requested_ms, &targets, snap_threshold_ms);
+
+    let feedback = match edge {
+        TrimEdge::Start => {
+            let max_extend_left_tl = ((clip_snapshot.source_in_ms as f64) / speed).floor() as u64;
+            let earliest_from_source = old_start.saturating_sub(max_extend_left_tl);
+            let min_start = left_neighbor_end.max(earliest_from_source);
+            let max_start = old_end.saturating_sub(min_duration_ms);
+            let clamped_start = snap_res.time_ms.clamp(min_start, max_start.max(min_start));
+
+            let new_source_in = if clamped_start <= old_start {
+                let delta_src = (((old_start - clamped_start) as f64) * speed).round() as u64;
+                clip_snapshot.source_in_ms.saturating_sub(delta_src)
+            } else {
+                let delta_src = (((clamped_start - old_start) as f64) * speed).round() as u64;
+                (clip_snapshot.source_in_ms + delta_src)
+                    .min(clip_snapshot.source_out_ms.saturating_sub(1))
+            };
+
+            let clip = &mut project.tracks[track_idx].clips[clip_idx];
+            clip.timeline_start_ms = clamped_start;
+            clip.source_in_ms = new_source_in;
+
+            let snapped = snap_res.snapped_to.is_some() && clamped_start == snap_res.time_ms;
+            EditFeedback {
+                snapped,
+                snap_time_ms: if snapped { Some(clamped_start) } else { None },
+                actual_start_ms: clamped_start,
+            }
+        }
+        TrimEdge::End => {
+            let earliest_end = old_start.saturating_add(min_duration_ms);
+            let max_tl_from_source =
+                (((asset_duration_ms.saturating_sub(clip_snapshot.source_in_ms)) as f64) / speed)
+                    .floor() as u64;
+            let latest_from_source = old_start.saturating_add(max_tl_from_source);
+            let max_end = right_neighbor_start.min(latest_from_source);
+            let clamped_end = snap_res.time_ms.clamp(earliest_end, max_end.max(earliest_end));
+
+            let target_tl_dur = clamped_end.saturating_sub(old_start);
+            let delta_src = ((target_tl_dur as f64) * speed).round().max(1.0) as u64;
+            let new_source_out = (clip_snapshot.source_in_ms + delta_src)
+                .clamp(clip_snapshot.source_in_ms + 1, asset_duration_ms);
+
+            let clip = &mut project.tracks[track_idx].clips[clip_idx];
+            clip.source_out_ms = new_source_out;
+            let actual_end = clip.timeline_end_ms();
+
+            let snapped =
+                snap_res.snapped_to.is_some() && actual_end.abs_diff(snap_res.time_ms) <= 1;
+            EditFeedback {
+                snapped,
+                snap_time_ms: if snapped { Some(actual_end) } else { None },
+                actual_start_ms: clip.timeline_start_ms,
+            }
+        }
+    };
+
+    project.meta.updated_at_ms = now_epoch_ms();
+    Ok(feedback)
+}
+
+/// Splits a clip into two adjacent clips at `split_at_ms` and returns `(left_id, right_id)`.
+pub fn split_clip(
+    project: &mut Project,
+    clip_id: &str,
+    split_at_ms: u64,
+) -> Result<(String, String), CoreError> {
+    let (track_idx, clip_idx) = find_clip_location(project, clip_id)?;
+    if project.tracks[track_idx].locked {
+        return Err(CoreError::TrackLocked(project.tracks[track_idx].id.clone()));
+    }
+
+    let min_dur = frame_duration_ms(project.meta.fps);
+    let clip = project.tracks[track_idx].clips[clip_idx].clone();
+    let clip_start = clip.timeline_start_ms;
+    let clip_end = clip.timeline_end_ms();
+
+    if split_at_ms < clip_start.saturating_add(min_dur)
+        || split_at_ms > clip_end.saturating_sub(min_dur)
+    {
+        return Err(CoreError::InvalidSplitPoint { split_at_ms });
+    }
+
+    let speed = clip.speed.clamp(MIN_CLIP_SPEED, MAX_CLIP_SPEED) as f64;
+    let offset_tl_ms = split_at_ms - clip_start;
+    let offset_src_ms = ((offset_tl_ms as f64) * speed).round() as u64;
+    let split_source_ms = clip.source_in_ms.saturating_add(offset_src_ms);
+
+    if split_source_ms <= clip.source_in_ms || split_source_ms >= clip.source_out_ms {
+        return Err(CoreError::InvalidSplitPoint { split_at_ms });
+    }
+
+    let left_id = clip.id.clone();
+    let right_id = Uuid::new_v4().to_string();
+
+    let left_clip = TimelineClip {
+        source_out_ms: split_source_ms,
+        ..clip.clone()
+    };
+    let right_clip = TimelineClip {
+        id: right_id.clone(),
+        asset_id: clip.asset_id,
+        timeline_start_ms: split_at_ms,
+        source_in_ms: split_source_ms,
+        source_out_ms: clip.source_out_ms,
+        speed: clip.speed,
+        transition_in: None,
+        effects: clip.effects,
+    };
+
+    let track = &mut project.tracks[track_idx];
+    track.clips[clip_idx] = left_clip;
+    track.clips.insert(clip_idx + 1, right_clip);
+    project.meta.updated_at_ms = now_epoch_ms();
+
+    Ok((left_id, right_id))
+}
+
+/// Deletes a clip from its track.
+pub fn delete_clip(project: &mut Project, clip_id: &str) -> Result<(), CoreError> {
+    let (track_idx, clip_idx) = find_clip_location(project, clip_id)?;
+    if project.tracks[track_idx].locked {
+        return Err(CoreError::TrackLocked(project.tracks[track_idx].id.clone()));
+    }
+
+    project.tracks[track_idx].clips.remove(clip_idx);
+    project.meta.updated_at_ms = now_epoch_ms();
+    Ok(())
+}
+
+/// Computes total timeline duration across all tracks in milliseconds.
+pub fn total_timeline_duration_ms(project: &Project) -> u64 {
+    project
+        .tracks
+        .iter()
+        .flat_map(|track| track.clips.iter())
+        .map(TimelineClip::timeline_end_ms)
+        .max()
+        .unwrap_or(0)
+}
+
+fn is_kind_compatible(asset_kind: MediaKind, track_kind: TrackKind) -> bool {
+    matches!(
+        (asset_kind, track_kind),
+        (MediaKind::Video, TrackKind::Video) | (MediaKind::Audio, TrackKind::Audio)
+    )
+}
+
+fn find_clip_location(project: &Project, clip_id: &str) -> Result<(usize, usize), CoreError> {
+    for (track_idx, track) in project.tracks.iter().enumerate() {
+        if let Some(clip_idx) = track.clips.iter().position(|c| c.id == clip_id) {
+            return Ok((track_idx, clip_idx));
+        }
+    }
+    Err(CoreError::ClipNotFound(clip_id.to_string()))
+}
+
+fn collect_snap_targets(
+    project: &Project,
+    excluded_clip_id: Option<&str>,
+    excluded_edge: Option<(&str, TrimEdge)>,
+    playhead_ms: Option<u64>,
+) -> Vec<SnapTarget> {
+    let mut targets = vec![SnapTarget::TimelineStart];
+
+    if let Some(ph) = playhead_ms {
+        targets.push(SnapTarget::Playhead(ph));
+    }
+
+    for beat in project.beats.active_beats() {
+        targets.push(SnapTarget::Beat(beat.time_ms));
+    }
+
+    for track in &project.tracks {
+        for clip in &track.clips {
+            if excluded_clip_id == Some(clip.id.as_str()) {
+                continue;
+            }
+            let skip_start = excluded_edge == Some((clip.id.as_str(), TrimEdge::Start));
+            let skip_end = excluded_edge == Some((clip.id.as_str(), TrimEdge::End));
+            if !skip_start {
+                targets.push(SnapTarget::ClipEdge(clip.timeline_start_ms));
+            }
+            if !skip_end {
+                targets.push(SnapTarget::ClipEdge(clip.timeline_end_ms()));
+            }
+        }
+    }
+
+    targets
+}
+
+fn resolve_forward_collision(
+    sorted_clips: &[TimelineClip],
+    requested_start_ms: u64,
+    duration_ms: u64,
+) -> u64 {
+    let mut candidate = requested_start_ms;
+    for existing in sorted_clips {
+        let ex_start = existing.timeline_start_ms;
+        let ex_end = existing.timeline_end_ms();
+        let cand_end = candidate.saturating_add(duration_ms);
+        if candidate < ex_end && cand_end > ex_start {
+            candidate = ex_end;
+        }
+    }
+    candidate
+}
+
+fn find_nearest_non_overlapping_start(
+    other_clips: &[TimelineClip],
+    desired_start_ms: u64,
+    duration_ms: u64,
+) -> u64 {
+    if other_clips.is_empty() {
+        return desired_start_ms;
+    }
+
+    let mut sorted = other_clips.to_vec();
+    sorted.sort_by_key(|c| c.timeline_start_ms);
+
+    let mut best_start: Option<u64> = None;
+    let mut best_dist = u64::MAX;
+    let mut cursor = 0_u64;
+
+    for clip in &sorted {
+        let gap_end = clip.timeline_start_ms;
+        if gap_end >= cursor.saturating_add(duration_ms) {
+            let max_valid = gap_end - duration_ms;
+            let clamped = desired_start_ms.clamp(cursor, max_valid);
+            let dist = desired_start_ms.abs_diff(clamped);
+            if dist < best_dist {
+                best_dist = dist;
+                best_start = Some(clamped);
+            }
+        }
+        cursor = cursor.max(clip.timeline_end_ms());
+    }
+
+    // Trailing open interval `[cursor, infinity)`.
+    let trailing = desired_start_ms.max(cursor);
+    let trailing_dist = desired_start_ms.abs_diff(trailing);
+    if trailing_dist < best_dist || best_start.is_none() {
+        trailing
+    } else {
+        best_start.unwrap_or(trailing)
+    }
+}

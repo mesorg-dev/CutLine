@@ -5,4 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+rustfft.workspace = true
 serde.workspace = true
+symphonia.workspace = true
+thiserror.workspace = true

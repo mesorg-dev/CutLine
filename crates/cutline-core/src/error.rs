@@ -1,7 +1,7 @@
 use thiserror::Error;
 
-/// Errors returned by `cutline-core` validation and serialization operations.
-#[derive(Debug, Error, Clone, PartialEq, Eq)]
+/// Errors returned by `cutline-core` validation, timeline, and serialization operations.
+#[derive(Debug, Error, Clone, PartialEq)]
 pub enum CoreError {
     #[error("Project name must not be empty")]
     EmptyProjectName,
@@ -28,6 +28,34 @@ pub enum CoreError {
 
     #[error("Proxy keyframe interval ({value}ms) must be greater than 0")]
     InvalidKeyframeInterval { value: u32 },
+
+    #[error("Media asset not found: {0}")]
+    AssetNotFound(String),
+
+    #[error("Track not found: {0}")]
+    TrackNotFound(String),
+
+    #[error("Clip not found: {0}")]
+    ClipNotFound(String),
+
+    #[error("Track is locked: {0}")]
+    TrackLocked(String),
+
+    #[error("Asset media kind does not match target track ({track_id})")]
+    IncompatibleTrackKind { track_id: String },
+
+    #[error("Invalid source range [{source_in_ms}..{source_out_ms}] for asset duration {asset_duration_ms}ms")]
+    InvalidSourceRange {
+        source_in_ms: u64,
+        source_out_ms: u64,
+        asset_duration_ms: u64,
+    },
+
+    #[error("Clip speed ({0}) must be within 0.1..=8.0")]
+    InvalidClipSpeed(f32),
+
+    #[error("Split timestamp {split_at_ms}ms must fall strictly inside the clip")]
+    InvalidSplitPoint { split_at_ms: u64 },
 
     #[error("Serialization error: {0}")]
     Serialization(String),

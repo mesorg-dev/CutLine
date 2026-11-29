@@ -49,12 +49,9 @@ private fun CutlineApp() {
             activeProject = null
             projects = repository.loadProjects()
         }
-        val bitrateEstimate = remember(opened) {
-            repository.getRecommendedBitrates(opened)
-        }
         EditorPlaceholderScreen(
-            project = opened,
-            bitrateEstimate = bitrateEstimate,
+            projectId = opened.id,
+            repository = repository,
             onBack = {
                 activeProject = null
                 projects = repository.loadProjects()

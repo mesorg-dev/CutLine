@@ -4,8 +4,8 @@ use uuid::Uuid;
 
 use crate::error::CoreError;
 use crate::models::{
-    ExportConfig, Project, ProjectMeta, ProxyConfig, Resolution, VideoCodec, MAX_DIMENSION,
-    MAX_FPS, MIN_DIMENSION, MIN_FPS,
+    BeatTrackState, ExportConfig, Project, ProjectMeta, ProxyConfig, Resolution, Track, TrackKind,
+    VideoCodec, MAX_DIMENSION, MAX_FPS, MIN_DIMENSION, MIN_FPS,
 };
 
 /// Returns the version of the `cutline-core` crate.
@@ -70,14 +70,14 @@ pub fn validate_project_params(
 }
 
 /// Returns current UNIX epoch time in milliseconds.
-fn now_epoch_ms() -> u64 {
+pub(crate) fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
 
-/// Validates inputs and constructs a new [`Project`] with a UUID v4 identifier.
+/// Validates inputs and constructs a new [`Project`] with default video/audio tracks.
 pub fn create_project(
     name: impl Into<String>,
     resolution: Resolution,
@@ -101,6 +101,27 @@ pub fn create_project(
             updated_at_ms: timestamp_ms,
         },
         export_defaults: ExportConfig::default(),
+        assets: Vec::new(),
+        segments: Vec::new(),
+        tracks: vec![
+            Track {
+                id: Uuid::new_v4().to_string(),
+                kind: TrackKind::Video,
+                name: "Video 1".to_string(),
+                muted: false,
+                locked: false,
+                clips: Vec::new(),
+            },
+            Track {
+                id: Uuid::new_v4().to_string(),
+                kind: TrackKind::Audio,
+                name: "Audio 1".to_string(),
+                muted: false,
+                locked: false,
+                clips: Vec::new(),
+            },
+        ],
+        beats: BeatTrackState::default(),
     })
 }
 
@@ -124,7 +145,6 @@ pub fn recommended_bitrate_kbps(resolution: Resolution, fps: u32, codec: VideoCo
     };
 
     let raw_kbps = BASE_1080P_30_KBPS * resolution_factor * fps_factor * codec_factor;
-    // Round to nearest 100 kbps for clean UI presentation.
     let rounded = ((raw_kbps / 100.0).round() as u32) * 100;
     rounded.max(MIN_BITRATE_KBPS)
 }

@@ -1,22 +1,65 @@
 pub mod error;
 pub mod models;
 pub mod project;
+pub mod timeline;
 
 pub use error::CoreError;
 pub use models::{
-    BitrateMode, ExportConfig, ExportFormat, Project, ProjectMeta, ProxyConfig, ProxyQuality,
-    ProxyResolution, Resolution, ResolutionPreset, ResolutionPresetSpec, VideoCodec,
-    DEFAULT_AUDIO_BITRATE_KBPS, DEFAULT_PROXY_KEYFRAME_INTERVAL_MS, MAX_DIMENSION, MAX_FPS,
-    MIN_DIMENSION, MIN_FPS,
+    BeatTrackState, BitrateMode, ClipSegment, EffectInstance, ExportConfig, ExportFormat,
+    MediaAsset, MediaKind, Project, ProjectMeta, ProxyConfig, ProxyQuality, ProxyResolution,
+    Resolution, ResolutionPreset, ResolutionPresetSpec, TimelineClip, Track, TrackKind,
+    TransitionRef, VideoCodec, DEFAULT_AUDIO_BITRATE_KBPS, DEFAULT_BEAT_MIN_INTERVAL_MS,
+    DEFAULT_BEAT_SENSITIVITY, DEFAULT_PROXY_KEYFRAME_INTERVAL_MS, MAX_CLIP_SPEED, MAX_DIMENSION,
+    MAX_FPS, MIN_CLIP_SPEED, MIN_DIMENSION, MIN_FPS,
 };
 pub use project::{
     core_version, create_project, deserialize_project, recommended_bitrate_kbps,
     serialize_project, validate_project_params,
 };
+pub use timeline::{
+    add_clip_to_track, add_media_asset, delete_clip, frame_duration_ms, move_clip,
+    quantize_to_frame, snap_time, split_clip, total_timeline_duration_ms, trim_clip, EditFeedback,
+    ProjectHistory, SnapResult, SnapTarget, TrimEdge, MAX_HISTORY_STEPS,
+};
 
 #[cfg(test)]
 mod tests {
+    use cutline_audio::BeatMarker;
+
     use super::*;
+
+    fn test_project_with_video_and_audio_assets() -> (Project, String, String) {
+        let mut project = create_project(
+            "Timeline Test",
+            Resolution::from_preset(ResolutionPreset::Vertical1080),
+            30,
+            ProxyConfig::default(),
+        )
+        .unwrap();
+
+        let video_asset = add_media_asset(
+            &mut project,
+            MediaKind::Video,
+            "clip_a.mp4",
+            "/tmp/clip_a.mp4",
+            10_000,
+            Some(1080),
+            Some(1920),
+            Some(30.0),
+        );
+        let audio_asset = add_media_asset(
+            &mut project,
+            MediaKind::Audio,
+            "music.wav",
+            "/tmp/music.wav",
+            15_000,
+            None,
+            None,
+            None,
+        );
+
+        (project, video_asset, audio_asset)
+    }
 
     #[test]
     fn create_project_succeeds_for_presets() {
@@ -43,6 +86,11 @@ mod tests {
             assert_eq!(project.meta.fps, 60);
             assert_eq!(project.meta.id.len(), 36);
             assert_eq!(project.export_defaults, ExportConfig::default());
+            assert_eq!(project.tracks.len(), 2);
+            assert_eq!(project.tracks[0].kind, TrackKind::Video);
+            assert_eq!(project.tracks[0].name, "Video 1");
+            assert_eq!(project.tracks[1].kind, TrackKind::Audio);
+            assert_eq!(project.tracks[1].name, "Audio 1");
         }
     }
 
@@ -192,7 +240,7 @@ mod tests {
     }
 
     #[test]
-    fn serialize_and_deserialize_roundtrip() {
+    fn serialize_and_deserialize_roundtrip_and_step1_backwards_compat() {
         let project = create_project(
             "Travel Vlog",
             Resolution::from_preset(ResolutionPreset::Vertical1080),
@@ -210,6 +258,36 @@ mod tests {
         let json = serialize_project(&project).expect("serialize should succeed");
         let parsed = deserialize_project(&json).expect("deserialize should succeed");
         assert_eq!(project, parsed);
+
+        // Step 1 legacy JSON without assets/segments/tracks/beats must deserialize cleanly.
+        let legacy_json = r#"{
+            "meta": {
+                "id": "11111111-1111-4111-8111-111111111111",
+                "name": "Legacy Project",
+                "resolution": { "width": 1080, "height": 1920 },
+                "fps": 30,
+                "proxy": {
+                    "enabled": true,
+                    "resolution_preset": "P540",
+                    "fps_limit": null,
+                    "keyframe_interval_ms": 500,
+                    "quality": "Medium"
+                },
+                "created_at_ms": 1700000000000,
+                "updated_at_ms": 1700000000000
+            },
+            "export_defaults": {
+                "format": "Mp4",
+                "codec": "H264",
+                "bitrate_mode": "Auto",
+                "audio_bitrate_kbps": 192
+            }
+        }"#;
+        let legacy = deserialize_project(legacy_json).expect("legacy project should load");
+        assert_eq!(legacy.meta.name, "Legacy Project");
+        assert!(legacy.tracks.is_empty());
+        assert!(legacy.assets.is_empty());
+        assert!((legacy.beats.sensitivity - DEFAULT_BEAT_SENSITIVITY).abs() < f32::EPSILON);
     }
 
     #[test]
@@ -254,8 +332,183 @@ mod tests {
         assert!(b_1080_30_h265 < b_1080_30_h264);
         assert_eq!(b_1080_30_h265, 7_000);
 
-        // Minimum floor check
         let tiny = Resolution::new(256, 256);
         assert!(recommended_bitrate_kbps(tiny, 15, VideoCodec::H265) >= 1_000);
+    }
+
+    #[test]
+    fn snap_time_snaps_to_nearest_target_within_threshold() {
+        let targets = [
+            SnapTarget::TimelineStart,
+            SnapTarget::Beat(1000),
+            SnapTarget::ClipEdge(1080),
+            SnapTarget::Playhead(2500),
+        ];
+
+        let hit_beat = snap_time(1025, &targets, 40);
+        assert_eq!(hit_beat.time_ms, 1000);
+        assert_eq!(hit_beat.snapped_to, Some(SnapTarget::Beat(1000)));
+
+        let hit_edge = snap_time(1060, &targets, 40);
+        assert_eq!(hit_edge.time_ms, 1080);
+        assert_eq!(hit_edge.snapped_to, Some(SnapTarget::ClipEdge(1080)));
+
+        let miss = snap_time(1700, &targets, 40);
+        assert_eq!(miss.time_ms, 1700);
+        assert_eq!(miss.snapped_to, None);
+
+        assert_eq!(quantize_to_frame(1000, 30), 1000);
+    }
+
+    #[test]
+    fn move_clip_snaps_to_beats_and_avoids_collisions() {
+        let (mut project, video_asset, _) = test_project_with_video_and_audio_assets();
+        let video_track_id = project.tracks[0].id.clone();
+
+        project.beats.raw_beats = vec![BeatMarker {
+            time_ms: 4000,
+            strength: 0.9,
+        }];
+
+        // Clip 1 occupies [0..2000]
+        let clip1 =
+            add_clip_to_track(&mut project, &video_track_id, &video_asset, Some(0), 0, 2000, 1.0)
+                .unwrap();
+        // Clip 2 occupies [2000..3000]
+        let clip2 = add_clip_to_track(
+            &mut project,
+            &video_track_id,
+            &video_asset,
+            Some(2000),
+            0,
+            1000,
+            1.0,
+        )
+        .unwrap();
+
+        // Moving clip2 near beat 4000ms snaps to 4000ms.
+        let snap_feedback =
+            move_clip(&mut project, &clip2, &video_track_id, 4030, 50, None).unwrap();
+        assert!(snap_feedback.snapped);
+        assert_eq!(snap_feedback.snap_time_ms, Some(4000));
+        assert_eq!(snap_feedback.actual_start_ms, 4000);
+
+        // Trying to move clip2 onto clip1 [0..2000] clamps cleanly to 2000 without overlap.
+        let clamp_feedback =
+            move_clip(&mut project, &clip2, &video_track_id, 500, 50, None).unwrap();
+        assert!(!clamp_feedback.snapped);
+        assert_eq!(clamp_feedback.actual_start_ms, 2000);
+
+        let c1 = project.tracks[0].clips.iter().find(|c| c.id == clip1).unwrap();
+        let c2 = project.tracks[0].clips.iter().find(|c| c.id == clip2).unwrap();
+        assert!(c1.timeline_end_ms() <= c2.timeline_start_ms);
+    }
+
+    #[test]
+    fn trim_clip_respects_source_bounds_neighbors_and_snapping() {
+        let (mut project, video_asset, _) = test_project_with_video_and_audio_assets();
+        let video_track_id = project.tracks[0].id.clone();
+
+        project.beats.raw_beats = vec![BeatMarker {
+            time_ms: 2500,
+            strength: 0.95,
+        }];
+
+        // Left clip [0..1000]
+        let _left =
+            add_clip_to_track(&mut project, &video_track_id, &video_asset, Some(0), 0, 1000, 1.0)
+                .unwrap();
+        // Target clip [2000..5000] using source [1000..4000]
+        let mid = add_clip_to_track(
+            &mut project,
+            &video_track_id,
+            &video_asset,
+            Some(2000),
+            1000,
+            4000,
+            1.0,
+        )
+        .unwrap();
+
+        // Trim start toward beat at 2500ms -> snaps to 2500ms and advances source_in_ms to 1500.
+        let fb = trim_clip(&mut project, &mid, TrimEdge::Start, 2520, 40, None).unwrap();
+        assert!(fb.snapped);
+        assert_eq!(fb.actual_start_ms, 2500);
+        let clip_after_start_trim = project.tracks[0].clips.iter().find(|c| c.id == mid).unwrap();
+        assert_eq!(clip_after_start_trim.source_in_ms, 1500);
+        assert_eq!(clip_after_start_trim.timeline_duration_ms(), 2500);
+
+        // Trim start way left to 0ms -> clamped by left neighbor (1000ms) and source_in=0 (2500 - 1500 = 1000).
+        let fb_left = trim_clip(&mut project, &mid, TrimEdge::Start, 0, 40, None).unwrap();
+        assert_eq!(fb_left.actual_start_ms, 1000);
+
+        // Trim end beyond asset duration (10000ms) -> clamped to 1000 + 10000 = 11000ms.
+        let _fb_end = trim_clip(&mut project, &mid, TrimEdge::End, 25_000, 40, None).unwrap();
+        let clip_after_end_trim = project.tracks[0].clips.iter().find(|c| c.id == mid).unwrap();
+        assert_eq!(clip_after_end_trim.source_out_ms, 10_000);
+        assert_eq!(clip_after_end_trim.timeline_end_ms(), 11_000);
+    }
+
+    #[test]
+    fn split_delete_and_history_undo_redo_work() {
+        let (mut project, video_asset, audio_asset) = test_project_with_video_and_audio_assets();
+        let video_track_id = project.tracks[0].id.clone();
+        let audio_track_id = project.tracks[1].id.clone();
+
+        // Incompatible track kind check
+        let wrong_kind = add_clip_to_track(
+            &mut project,
+            &video_track_id,
+            &audio_asset,
+            Some(0),
+            0,
+            2000,
+            1.0,
+        );
+        assert!(matches!(
+            wrong_kind,
+            Err(CoreError::IncompatibleTrackKind { .. })
+        ));
+        assert!(add_clip_to_track(&mut project, &audio_track_id, &audio_asset, Some(0), 0, 2000, 1.0).is_ok());
+
+        let mut history = ProjectHistory::new();
+        let clip_id = add_clip_to_track(
+            &mut project,
+            &video_track_id,
+            &video_asset,
+            Some(0),
+            1000,
+            5000,
+            1.0,
+        )
+        .unwrap();
+
+        history.push_snapshot(project.clone());
+        let (left_id, right_id) = split_clip(&mut project, &clip_id, 1500).unwrap();
+        assert_eq!(project.tracks[0].clips.len(), 2);
+        assert_eq!(project.tracks[0].clips[0].id, left_id);
+        assert_eq!(project.tracks[0].clips[0].source_in_ms, 1000);
+        assert_eq!(project.tracks[0].clips[0].source_out_ms, 2500);
+        assert_eq!(project.tracks[0].clips[1].id, right_id);
+        assert_eq!(project.tracks[0].clips[1].timeline_start_ms, 1500);
+        assert_eq!(project.tracks[0].clips[1].source_in_ms, 2500);
+        assert_eq!(project.tracks[0].clips[1].source_out_ms, 5000);
+
+        history.push_snapshot(project.clone());
+        delete_clip(&mut project, &right_id).unwrap();
+        assert_eq!(project.tracks[0].clips.len(), 1);
+        assert!(history.can_undo());
+        assert!(!history.can_redo());
+
+        assert!(history.undo(&mut project));
+        assert_eq!(project.tracks[0].clips.len(), 2);
+        assert!(history.can_redo());
+
+        assert!(history.undo(&mut project));
+        assert_eq!(project.tracks[0].clips.len(), 1);
+        assert_eq!(project.tracks[0].clips[0].timeline_duration_ms(), 4000);
+
+        assert!(history.redo(&mut project));
+        assert_eq!(project.tracks[0].clips.len(), 2);
     }
 }

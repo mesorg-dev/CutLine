@@ -1,7 +1,15 @@
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use cutline_audio::{analyze_audio, AudioAnalysis, AudioError, BeatFocus, BeatMarker};
 use cutline_core::{
-    core_version as core_crate_version, create_project, deserialize_project,
-    recommended_bitrate_kbps, serialize_project, CoreError, ProxyConfig, ProxyQuality,
-    ProxyResolution, Resolution, ResolutionPresetSpec, VideoCodec,
+    add_clip_to_track, add_media_asset as core_add_media_asset,
+    core_version as core_crate_version, create_project, delete_clip as core_delete_clip,
+    deserialize_project, move_clip as core_move_clip, recommended_bitrate_kbps,
+    serialize_project, split_clip as core_split_clip, total_timeline_duration_ms,
+    trim_clip as core_trim_clip, CoreError, EditFeedback, MediaAsset, MediaKind, Project,
+    ProjectHistory, ProxyConfig, ProxyQuality, ProxyResolution, Resolution, ResolutionPresetSpec,
+    TimelineClip, Track, TrackKind, TrimEdge, VideoCodec,
 };
 
 uniffi::setup_scaffolding!();
@@ -12,6 +20,8 @@ pub enum FfiError {
     Validation { reason: String },
     #[error("{reason}")]
     Serialization { reason: String },
+    #[error("{reason}")]
+    Audio { reason: String },
 }
 
 impl From<CoreError> for FfiError {
@@ -21,6 +31,14 @@ impl From<CoreError> for FfiError {
             other => Self::Validation {
                 reason: other.to_string(),
             },
+        }
+    }
+}
+
+impl From<AudioError> for FfiError {
+    fn from(err: AudioError) -> Self {
+        Self::Audio {
+            reason: err.to_string(),
         }
     }
 }
@@ -94,6 +112,75 @@ impl From<FfiVideoCodec> for VideoCodec {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiBeatFocus {
+    Bass,
+    All,
+}
+
+impl From<FfiBeatFocus> for BeatFocus {
+    fn from(value: FfiBeatFocus) -> Self {
+        match value {
+            FfiBeatFocus::Bass => Self::Bass,
+            FfiBeatFocus::All => Self::All,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiMediaKind {
+    Video,
+    Audio,
+}
+
+impl From<FfiMediaKind> for MediaKind {
+    fn from(value: FfiMediaKind) -> Self {
+        match value {
+            FfiMediaKind::Video => Self::Video,
+            FfiMediaKind::Audio => Self::Audio,
+        }
+    }
+}
+
+impl From<MediaKind> for FfiMediaKind {
+    fn from(value: MediaKind) -> Self {
+        match value {
+            MediaKind::Video => Self::Video,
+            MediaKind::Audio => Self::Audio,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiTrackKind {
+    Video,
+    Audio,
+}
+
+impl From<TrackKind> for FfiTrackKind {
+    fn from(value: TrackKind) -> Self {
+        match value {
+            TrackKind::Video => Self::Video,
+            TrackKind::Audio => Self::Audio,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiTrimEdge {
+    Start,
+    End,
+}
+
+impl From<FfiTrimEdge> for TrimEdge {
+    fn from(value: FfiTrimEdge) -> Self {
+        match value {
+            FfiTrimEdge::Start => Self::Start,
+            FfiTrimEdge::End => Self::End,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
 pub struct FfiProxyConfig {
     pub enabled: bool,
@@ -160,6 +247,174 @@ pub struct FfiProjectMeta {
     pub updated_at_ms: u64,
 }
 
+impl From<&Project> for FfiProjectMeta {
+    fn from(project: &Project) -> Self {
+        Self {
+            id: project.meta.id.clone(),
+            name: project.meta.name.clone(),
+            width: project.meta.resolution.width,
+            height: project.meta.resolution.height,
+            fps: project.meta.fps,
+            proxy: project.meta.proxy.into(),
+            created_at_ms: project.meta.created_at_ms,
+            updated_at_ms: project.meta.updated_at_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct FfiBeatMarker {
+    pub time_ms: u64,
+    pub strength: f32,
+}
+
+impl From<BeatMarker> for FfiBeatMarker {
+    fn from(value: BeatMarker) -> Self {
+        Self {
+            time_ms: value.time_ms,
+            strength: value.strength,
+        }
+    }
+}
+
+impl From<FfiBeatMarker> for BeatMarker {
+    fn from(value: FfiBeatMarker) -> Self {
+        Self {
+            time_ms: value.time_ms,
+            strength: value.strength,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiAudioAnalysis {
+    pub duration_ms: u64,
+    pub sample_rate: u32,
+    pub estimated_bpm: Option<f32>,
+    pub waveform_peaks: Vec<f32>,
+    pub raw_beats: Vec<FfiBeatMarker>,
+}
+
+impl From<AudioAnalysis> for FfiAudioAnalysis {
+    fn from(value: AudioAnalysis) -> Self {
+        Self {
+            duration_ms: value.duration_ms,
+            sample_rate: value.sample_rate,
+            estimated_bpm: value.estimated_bpm,
+            waveform_peaks: value.waveform_peaks,
+            raw_beats: value.raw_beats.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiMediaAsset {
+    pub id: String,
+    pub kind: FfiMediaKind,
+    pub display_name: String,
+    pub source_path: String,
+    pub proxy_path: Option<String>,
+    pub duration_ms: u64,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub fps: Option<f32>,
+}
+
+impl From<&MediaAsset> for FfiMediaAsset {
+    fn from(asset: &MediaAsset) -> Self {
+        Self {
+            id: asset.id.clone(),
+            kind: asset.kind.into(),
+            display_name: asset.display_name.clone(),
+            source_path: asset.source_path.clone(),
+            proxy_path: asset.proxy_path.clone(),
+            duration_ms: asset.duration_ms,
+            width: asset.width,
+            height: asset.height,
+            fps: asset.fps,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiTimelineClip {
+    pub id: String,
+    pub asset_id: String,
+    pub timeline_start_ms: u64,
+    pub timeline_duration_ms: u64,
+    pub source_in_ms: u64,
+    pub source_out_ms: u64,
+    pub speed: f32,
+}
+
+impl From<&TimelineClip> for FfiTimelineClip {
+    fn from(clip: &TimelineClip) -> Self {
+        Self {
+            id: clip.id.clone(),
+            asset_id: clip.asset_id.clone(),
+            timeline_start_ms: clip.timeline_start_ms,
+            timeline_duration_ms: clip.timeline_duration_ms(),
+            source_in_ms: clip.source_in_ms,
+            source_out_ms: clip.source_out_ms,
+            speed: clip.speed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiTrack {
+    pub id: String,
+    pub kind: FfiTrackKind,
+    pub name: String,
+    pub muted: bool,
+    pub locked: bool,
+    pub clips: Vec<FfiTimelineClip>,
+}
+
+impl From<&Track> for FfiTrack {
+    fn from(track: &Track) -> Self {
+        Self {
+            id: track.id.clone(),
+            kind: track.kind.into(),
+            name: track.name.clone(),
+            muted: track.muted,
+            locked: track.locked,
+            clips: track.clips.iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiTimelineSnapshot {
+    pub meta: FfiProjectMeta,
+    pub assets: Vec<FfiMediaAsset>,
+    pub tracks: Vec<FfiTrack>,
+    pub active_beats: Vec<FfiBeatMarker>,
+    pub beat_source_asset_id: Option<String>,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub beat_sensitivity: f32,
+    pub estimated_bpm: Option<f32>,
+    pub total_duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FfiEditFeedback {
+    pub snapped: bool,
+    pub snap_time_ms: Option<u64>,
+    pub actual_start_ms: u64,
+}
+
+impl From<EditFeedback> for FfiEditFeedback {
+    fn from(value: EditFeedback) -> Self {
+        Self {
+            snapped: value.snapped,
+            snap_time_ms: value.snap_time_ms,
+            actual_start_ms: value.actual_start_ms,
+        }
+    }
+}
+
 /// Returns the `cutline-core` crate version exposed to mobile/desktop clients.
 #[uniffi::export]
 pub fn core_version() -> String {
@@ -183,16 +438,7 @@ pub fn create_project_json(
 #[uniffi::export]
 pub fn parse_project_meta(project_json: String) -> Result<FfiProjectMeta, FfiError> {
     let project = deserialize_project(&project_json)?;
-    Ok(FfiProjectMeta {
-        id: project.meta.id,
-        name: project.meta.name,
-        width: project.meta.resolution.width,
-        height: project.meta.resolution.height,
-        fps: project.meta.fps,
-        proxy: project.meta.proxy.into(),
-        created_at_ms: project.meta.created_at_ms,
-        updated_at_ms: project.meta.updated_at_ms,
-    })
+    Ok(FfiProjectMeta::from(&project))
 }
 
 /// Lists built-in project resolution presets defined in `cutline-core`.
@@ -215,17 +461,257 @@ pub fn calc_recommended_bitrate(
     recommended_bitrate_kbps(Resolution::new(width, height), fps, codec.into())
 }
 
+/// Decodes an audio file, extracts waveform peaks, and detects raw beat candidates.
+#[uniffi::export]
+pub fn analyze_audio_file(
+    path: String,
+    focus: FfiBeatFocus,
+    peaks_per_second: u32,
+) -> Result<FfiAudioAnalysis, FfiError> {
+    let analysis = analyze_audio(Path::new(&path), focus.into(), peaks_per_second)?;
+    Ok(analysis.into())
+}
+
+struct SessionInner {
+    project: Project,
+    history: ProjectHistory,
+}
+
+/// Stateful editing session holding the active [`Project`] and undo/redo history.
+#[derive(uniffi::Object)]
+pub struct EditorSession {
+    inner: Mutex<SessionInner>,
+}
+
+impl EditorSession {
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, SessionInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+#[uniffi::export]
+impl EditorSession {
+    /// Opens an editing session from a serialized `.cutline.json` project string.
+    #[uniffi::constructor]
+    pub fn from_json(json: String) -> Result<Arc<Self>, FfiError> {
+        let project = deserialize_project(&json)?;
+        Ok(Arc::new(Self {
+            inner: Mutex::new(SessionInner {
+                project,
+                history: ProjectHistory::new(),
+            }),
+        }))
+    }
+
+    /// Serializes the current project state to JSON for saving on disk.
+    pub fn export_json(&self) -> Result<String, FfiError> {
+        let guard = self.lock_inner();
+        Ok(serialize_project(&guard.project)?)
+    }
+
+    /// Returns a read-only snapshot of project metadata, tracks, clips, beats, and undo/redo state.
+    pub fn get_snapshot(&self) -> FfiTimelineSnapshot {
+        let guard = self.lock_inner();
+        let project = &guard.project;
+        let active_beats = project
+            .beats
+            .active_beats()
+            .into_iter()
+            .map(Into::into)
+            .collect();
+
+        FfiTimelineSnapshot {
+            meta: FfiProjectMeta::from(project),
+            assets: project.assets.iter().map(Into::into).collect(),
+            tracks: project.tracks.iter().map(Into::into).collect(),
+            active_beats,
+            beat_source_asset_id: project.beats.source_asset_id.clone(),
+            can_undo: guard.history.can_undo(),
+            can_redo: guard.history.can_redo(),
+            beat_sensitivity: project.beats.sensitivity,
+            estimated_bpm: project.beats.estimated_bpm,
+            total_duration_ms: total_timeline_duration_ms(project),
+        }
+    }
+
+    /// Stores decoded beat analysis results in the project state.
+    pub fn set_beat_analysis(
+        &self,
+        source_asset_id: Option<String>,
+        estimated_bpm: Option<f32>,
+        raw_beats: Vec<FfiBeatMarker>,
+    ) {
+        let mut guard = self.lock_inner();
+        let snapshot = guard.project.clone();
+        guard.history.push_snapshot(snapshot);
+        guard.project.beats.source_asset_id = source_asset_id;
+        guard.project.beats.estimated_bpm = estimated_bpm;
+        guard.project.beats.raw_beats = raw_beats.into_iter().map(Into::into).collect();
+    }
+
+    /// Updates sensitivity (`0.0..=1.0`) and returns newly filtered active beat markers.
+    pub fn set_beat_sensitivity(&self, sensitivity: f32) -> Vec<FfiBeatMarker> {
+        let mut guard = self.lock_inner();
+        guard.project.beats.sensitivity = sensitivity.clamp(0.0, 1.0);
+        guard
+            .project
+            .beats
+            .active_beats()
+            .into_iter()
+            .map(Into::into)
+            .collect()
+    }
+
+    /// Registers a media asset on the project and returns its asset ID.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_media_asset(
+        &self,
+        kind: FfiMediaKind,
+        display_name: String,
+        source_path: String,
+        duration_ms: u64,
+        width: Option<u32>,
+        height: Option<u32>,
+        fps: Option<f32>,
+    ) -> Result<String, FfiError> {
+        if display_name.trim().is_empty() || source_path.trim().is_empty() {
+            return Err(FfiError::Validation {
+                reason: "Asset name and source path must not be empty".to_string(),
+            });
+        }
+        let mut guard = self.lock_inner();
+        let snapshot = guard.project.clone();
+        let id = core_add_media_asset(
+            &mut guard.project,
+            kind.into(),
+            display_name,
+            source_path,
+            duration_ms,
+            width,
+            height,
+            fps,
+        );
+        guard.history.push_snapshot(snapshot);
+        Ok(id)
+    }
+
+    /// Adds a clip to the specified track and returns the created clip ID.
+    pub fn add_clip(
+        &self,
+        track_id: String,
+        asset_id: String,
+        requested_start_ms: Option<u64>,
+        source_in_ms: u64,
+        source_out_ms: u64,
+        speed: f32,
+    ) -> Result<String, FfiError> {
+        let mut guard = self.lock_inner();
+        let snapshot = guard.project.clone();
+        let clip_id = add_clip_to_track(
+            &mut guard.project,
+            &track_id,
+            &asset_id,
+            requested_start_ms,
+            source_in_ms,
+            source_out_ms,
+            speed,
+        )?;
+        guard.history.push_snapshot(snapshot);
+        Ok(clip_id)
+    }
+
+    /// Moves a clip in time or between compatible tracks with magnetic snapping.
+    pub fn move_clip(
+        &self,
+        clip_id: String,
+        target_track_id: String,
+        requested_start_ms: u64,
+        snap_threshold_ms: u64,
+        playhead_ms: Option<u64>,
+    ) -> Result<FfiEditFeedback, FfiError> {
+        let mut guard = self.lock_inner();
+        let snapshot = guard.project.clone();
+        let feedback = core_move_clip(
+            &mut guard.project,
+            &clip_id,
+            &target_track_id,
+            requested_start_ms,
+            snap_threshold_ms,
+            playhead_ms,
+        )?;
+        guard.history.push_snapshot(snapshot);
+        Ok(feedback.into())
+    }
+
+    /// Trims a clip boundary with snapping and collision clamping.
+    pub fn trim_clip(
+        &self,
+        clip_id: String,
+        edge: FfiTrimEdge,
+        requested_ms: u64,
+        snap_threshold_ms: u64,
+        playhead_ms: Option<u64>,
+    ) -> Result<FfiEditFeedback, FfiError> {
+        let mut guard = self.lock_inner();
+        let snapshot = guard.project.clone();
+        let feedback = core_trim_clip(
+            &mut guard.project,
+            &clip_id,
+            edge.into(),
+            requested_ms,
+            snap_threshold_ms,
+            playhead_ms,
+        )?;
+        guard.history.push_snapshot(snapshot);
+        Ok(feedback.into())
+    }
+
+    /// Splits a clip at `split_at_ms` and returns `[left_clip_id, right_clip_id]`.
+    pub fn split_clip(&self, clip_id: String, split_at_ms: u64) -> Result<Vec<String>, FfiError> {
+        let mut guard = self.lock_inner();
+        let snapshot = guard.project.clone();
+        let (left_id, right_id) = core_split_clip(&mut guard.project, &clip_id, split_at_ms)?;
+        guard.history.push_snapshot(snapshot);
+        Ok(vec![left_id, right_id])
+    }
+
+    /// Deletes a clip from the timeline.
+    pub fn delete_clip(&self, clip_id: String) -> Result<(), FfiError> {
+        let mut guard = self.lock_inner();
+        let snapshot = guard.project.clone();
+        core_delete_clip(&mut guard.project, &clip_id)?;
+        guard.history.push_snapshot(snapshot);
+        Ok(())
+    }
+
+    /// Undoes the last timeline mutation.
+    pub fn undo(&self) -> bool {
+        let mut guard = self.lock_inner();
+        let SessionInner { project, history } = &mut *guard;
+        history.undo(project)
+    }
+
+    /// Re-applies the last undone timeline mutation.
+    pub fn redo(&self) -> bool {
+        let mut guard = self.lock_inner();
+        let SessionInner { project, history } = &mut *guard;
+        history.redo(project)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn ffi_create_parse_and_bitrate_roundtrip() {
+    fn ffi_session_timeline_and_beats_roundtrip() {
         let presets = list_project_presets();
         assert_eq!(presets.len(), 4);
 
         let json = create_project_json(
-            "FFI Test".to_string(),
+            "FFI Session Test".to_string(),
             presets[0].width,
             presets[0].height,
             60,
@@ -239,11 +725,54 @@ mod tests {
         )
         .expect("ffi create should succeed");
 
-        let meta = parse_project_meta(json).expect("ffi parse should succeed");
-        assert_eq!(meta.name, "FFI Test");
-        assert_eq!(meta.width, 1080);
-        assert_eq!(meta.height, 1920);
-        assert_eq!(meta.fps, 60);
+        let session = EditorSession::from_json(json).expect("session open should succeed");
+        let snap = session.get_snapshot();
+        assert_eq!(snap.tracks.len(), 2);
+
+        session.set_beat_analysis(
+            None,
+            Some(120.0),
+            vec![
+                FfiBeatMarker {
+                    time_ms: 1000,
+                    strength: 0.9,
+                },
+                FfiBeatMarker {
+                    time_ms: 1500,
+                    strength: 0.25,
+                },
+            ],
+        );
+
+        let high = session.set_beat_sensitivity(0.95);
+        assert_eq!(high.len(), 2);
+        let low = session.set_beat_sensitivity(0.10);
+        assert_eq!(low.len(), 1);
+
+        let video_track_id = snap.tracks[0].id.clone();
+        let asset_id = session
+            .add_media_asset(
+                FfiMediaKind::Video,
+                "intro.mp4".to_string(),
+                "/tmp/intro.mp4".to_string(),
+                5000,
+                Some(1080),
+                Some(1920),
+                Some(60.0),
+            )
+            .unwrap();
+        let clip_id = session
+            .add_clip(video_track_id.clone(), asset_id, Some(0), 0, 4000, 1.0)
+            .unwrap();
+        let halves = session.split_clip(clip_id, 2000).unwrap();
+        assert_eq!(halves.len(), 2);
+        assert!(session.get_snapshot().can_undo);
+        assert!(session.undo());
+        assert_eq!(session.get_snapshot().tracks[0].clips.len(), 1);
+
+        let exported = session.export_json().unwrap();
+        let meta = parse_project_meta(exported).unwrap();
+        assert_eq!(meta.name, "FFI Session Test");
 
         let h264 = calc_recommended_bitrate(meta.width, meta.height, meta.fps, FfiVideoCodec::H264);
         let h265 = calc_recommended_bitrate(meta.width, meta.height, meta.fps, FfiVideoCodec::H265);
