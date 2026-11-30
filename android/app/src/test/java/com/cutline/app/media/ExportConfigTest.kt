@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import uniffi.cutline_ffi.FfiClipTransform
 import uniffi.cutline_ffi.FfiExportConfig
 import uniffi.cutline_ffi.FfiExportFormat
 import uniffi.cutline_ffi.FfiMediaAsset
@@ -35,6 +36,7 @@ class ExportConfigTest {
                 speed = 1.0f,
                 transitionIn = null,
                 effects = emptyList(),
+                transform = FfiClipTransform(0f, 0f, 1f, 0f, 1f),
             ),
         ),
     ): FfiTimelineSnapshot {

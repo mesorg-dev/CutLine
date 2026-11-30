@@ -1,0 +1,32 @@
+id = "rgb-impact"
+name = "RGB-импульс"
+kind = "transition"
+version = "1.0.0"
+category = "Биты / Динамика"
+description = "Короткий удар с расхождением RGB-каналов и микро-зумом под бит."
+shader_glsl = "shader.glsl"
+shader_wgsl = "shader.wgsl"
+
+[[params]]
+key = "amount"
+label = "Расхождение RGB"
+default = 0.04
+min = 0.005
+max = 0.09
+step = 0.005
+
+[[params]]
+key = "zoom_punch"
+label = "Микро-зум"
+default = 0.25
+min = 0.0
+max = 0.8
+step = 0.05
+
+[[params]]
+key = "curve"
+label = "Резкость кривой"
+default = 2.2
+min = 0.6
+max = 4.0
+step = 0.1

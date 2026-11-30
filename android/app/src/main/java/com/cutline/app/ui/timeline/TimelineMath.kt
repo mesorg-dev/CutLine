@@ -177,4 +177,89 @@ object TimelineMath {
             "${stem.take(safeMax - 1).trimEnd()}…"
         }
     }
+
+    data class TransitionSeamInput(
+        val id: String,
+        val timelineStartMs: Long,
+        val timelineDurationMs: Long,
+        val hasTransitionIn: Boolean,
+    )
+
+    data class TransitionSeam(
+        val leftClipId: String,
+        val rightClipId: String,
+        val seamTimeMs: Long,
+        val hasTransition: Boolean,
+    )
+
+    /**
+     * Finds consecutive adjacent clip pairs `(clipA, clipB)` on a video track
+     * whose gap lies within `[0 .. toleranceMs]` (60 ms default ~1-2 frame rounding allowance).
+     */
+    fun findTransitionSeams(
+        clips: List<TransitionSeamInput>,
+        toleranceMs: Long = 60L,
+    ): List<TransitionSeam> {
+        if (clips.size < 2) return emptyList()
+        val safeTolerance = toleranceMs.coerceAtLeast(0L)
+        val sorted = clips.sortedBy { it.timelineStartMs }
+        val seams = mutableListOf<TransitionSeam>()
+        for (idx in 0 until sorted.lastIndex) {
+            val clipA = sorted[idx]
+            val clipB = sorted[idx + 1]
+            val clipAEnd = clipA.timelineStartMs + clipA.timelineDurationMs.coerceAtLeast(0L)
+            val gap = clipB.timelineStartMs - clipAEnd
+            if (gap in 0L..safeTolerance) {
+                seams.add(
+                    TransitionSeam(
+                        leftClipId = clipA.id,
+                        rightClipId = clipB.id,
+                        seamTimeMs = clipB.timelineStartMs,
+                        hasTransition = clipB.hasTransitionIn,
+                    ),
+                )
+            }
+        }
+        return seams
+    }
+
+    /**
+     * Determines whether a transition seam button should be shown without conflicting
+     * with narrow clips or trim handles on a selected/dragged clip.
+     */
+    fun shouldShowTransitionSeamButton(
+        leftWidthPx: Float,
+        rightWidthPx: Float,
+        leftClipId: String,
+        rightClipId: String,
+        selectedClipId: String?,
+        draggingClipId: String?,
+        minClipWidthPx: Float,
+    ): Boolean {
+        if (!leftWidthPx.isFinite() || !rightWidthPx.isFinite() || !minClipWidthPx.isFinite()) {
+            return false
+        }
+        if (leftWidthPx < minClipWidthPx || rightWidthPx < minClipWidthPx) return false
+        if (selectedClipId == leftClipId || selectedClipId == rightClipId) return false
+        if (draggingClipId == leftClipId || draggingClipId == rightClipId) return false
+        return true
+    }
+
+    /**
+     * Clamps a transform payload into the exact editor limits enforced by `cutline-core`.
+     */
+    fun clampTransformValues(
+        offsetX: Float,
+        offsetY: Float,
+        scale: Float,
+        rotationDeg: Float,
+        opacity: Float,
+    ): FloatArray {
+        val ox = if (offsetX.isFinite()) offsetX.coerceIn(-2.0f, 2.0f) else 0f
+        val oy = if (offsetY.isFinite()) offsetY.coerceIn(-2.0f, 2.0f) else 0f
+        val sc = if (scale.isFinite()) scale.coerceIn(0.1f, 5.0f) else 1.0f
+        val rot = if (rotationDeg.isFinite()) rotationDeg.coerceIn(-360.0f, 360.0f) else 0f
+        val op = if (opacity.isFinite()) opacity.coerceIn(0.0f, 1.0f) else 1.0f
+        return floatArrayOf(ox, oy, sc, rot, op)
+    }
 }

@@ -5,6 +5,7 @@ struct Uniforms {
     is_outgoing: f32,
     resolution: vec2<f32>,
     param0: f32, // strength
+    param1: f32, // curve
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -15,8 +16,8 @@ struct Uniforms {
 fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     let clamped = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0));
     let p = clamp(u.progress, 0.0, 1.0);
-    let inv = 1.0 - p;
-    let envelope = select(inv * inv, p * p, u.is_outgoing > 0.5);
+    let ramp = select(1.0 - p, p, u.is_outgoing > 0.5);
+    let envelope = pow(clamp(ramp, 0.0, 1.0), max(u.param1, 0.5));
     let zoom = 1.0 + clamp(u.param0, 0.0, 1.2) * 0.45 * envelope;
     let centered = (clamped - vec2<f32>(0.5)) / zoom + vec2<f32>(0.5);
     let dir = (clamped - vec2<f32>(0.5)) * (0.015 * clamp(u.param0, 0.0, 1.0) * envelope);

@@ -1,0 +1,24 @@
+id = "blur-gaussian"
+name = "Размытие (Blur)"
+kind = "effect"
+version = "1.0.0"
+category = "Оптика"
+description = "Мягкое настраиваемое размытие для фонов, интро и текстовых подложек."
+shader_glsl = "shader.glsl"
+shader_wgsl = "shader.wgsl"
+
+[[params]]
+key = "radius"
+label = "Радиус"
+default = 3.5
+min = 0.0
+max = 12.0
+step = 0.5
+
+[[params]]
+key = "mix"
+label = "Смешивание"
+default = 1.0
+min = 0.0
+max = 1.0
+step = 0.05

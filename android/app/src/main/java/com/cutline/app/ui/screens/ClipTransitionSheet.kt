@@ -17,9 +17,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.RestartAlt
 import androidx.compose.material.icons.outlined.Storefront
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -54,6 +56,7 @@ import kotlin.math.roundToLong
 fun ClipTransitionSheet(
     clip: FfiTimelineClip,
     installedPackages: List<InstalledEffectPackage>,
+    title: String = "Входной переход",
     onApplyTransition: (transitionId: String, durationMs: ULong, params: Map<String, Float>) -> Unit,
     onClearTransition: () -> Unit,
     onOpenStore: () -> Unit,
@@ -116,7 +119,7 @@ fun ClipTransitionSheet(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(
-                    text = "Входной переход",
+                    text = title,
                     style = MaterialTheme.typography.titleLarge,
                     maxLines = 1,
                     softWrap = false,
@@ -192,17 +195,23 @@ fun ClipTransitionSheet(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.padding(12.dp),
                     ) {
                         Text(
-                            text = "Нет скачанных переходов. Скачайте готовые переходы (Белая вспышка, Зум-удар, Тряска и др.) в магазине.",
+                            text = "Нет скачанных переходов. Загрузите набор переходов (Зум с размытием, Вращение, Глитч-удар и др.) в магазине.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        TextButton(onClick = onOpenStore) {
+                        FilledTonalButton(
+                            onClick = onOpenStore,
+                            shape = RoundedCornerShape(CutlineRadius.Pill),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(Icons.Outlined.Storefront, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = "Открыть магазин переходов →",
+                                text = "Скачать переходы из магазина",
                                 maxLines = 1,
                                 softWrap = false,
                             )
@@ -237,6 +246,39 @@ fun ClipTransitionSheet(
                             softWrap = false,
                         )
                     }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                    ) {
+                        listOf(0.15f, 0.25f, 0.4f, 0.6f, 1.0f).forEach { presetSec ->
+                            val enabledPreset = presetSec <= maxAllowedSec + 0.01f
+                            val effectiveSec = presetSec.coerceIn(0.1f, maxAllowedSec)
+                            val selectedPreset = kotlin.math.abs(durationSec - effectiveSec) < 0.02f && enabledPreset
+                            FilterChip(
+                                selected = selectedPreset,
+                                enabled = enabledPreset,
+                                onClick = {
+                                    durationSec = effectiveSec
+                                    selectedTransitionId?.let { tid ->
+                                        onApplyTransition(
+                                            tid,
+                                            (effectiveSec * 1000f).roundToLong().coerceAtLeast(50L).toULong(),
+                                            paramValues.toMap(),
+                                        )
+                                    }
+                                },
+                                label = {
+                                    Text(
+                                        text = if (presetSec == 1.0f) "1.0s" else "${presetSec}s",
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                },
+                            )
+                        }
+                    }
                     Slider(
                         value = durationSec.coerceIn(0.1f, maxAllowedSec),
                         onValueChange = { next ->
@@ -256,6 +298,41 @@ fun ClipTransitionSheet(
                 }
 
                 if (activePkg != null && activePkg.manifest.params.isNotEmpty()) {
+                    Row(
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "Параметры перехода",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                        TextButton(
+                            onClick = {
+                                activePkg.manifest.params.forEach { spec ->
+                                    paramValues[spec.key] = spec.defaultValue
+                                }
+                                onApplyTransition(
+                                    activePkg.manifest.id,
+                                    (durationSec * 1000f).roundToLong().coerceAtLeast(50L).toULong(),
+                                    paramValues.toMap(),
+                                )
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        ) {
+                            Icon(Icons.Outlined.RestartAlt, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "Сбросить параметры",
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
                     activePkg.manifest.params.forEach { spec ->
                         val valNow = (paramValues[spec.key] ?: spec.defaultValue)
                             .coerceIn(spec.minValue, spec.maxValue)

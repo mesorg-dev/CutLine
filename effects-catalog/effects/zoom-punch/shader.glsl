@@ -11,11 +11,13 @@ uniform float uProgress;
 uniform float uIsOutgoing;
 uniform vec2 uResolution;
 uniform float uParam0; // strength (0.1 .. 1.0)
+uniform float uParam1; // curve (0.6 .. 4.0)
 
 void main() {
     vec2 uv = clamp(vTexSamplingCoord, 0.0, 1.0);
     float p = clamp(uProgress, 0.0, 1.0);
-    float envelope = (uIsOutgoing > 0.5) ? (p * p) : ((1.0 - p) * (1.0 - p));
+    float ramp = (uIsOutgoing > 0.5) ? p : (1.0 - p);
+    float envelope = pow(clamp(ramp, 0.0, 1.0), max(uParam1, 0.5));
     float zoom = 1.0 + clamp(uParam0, 0.0, 1.2) * 0.45 * envelope;
 
     vec2 centered = (uv - 0.5) / zoom + 0.5;

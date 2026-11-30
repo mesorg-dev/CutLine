@@ -1,0 +1,24 @@
+id = "sharpen-clarity"
+name = "Резкость / Чёткость"
+kind = "effect"
+version = "1.0.0"
+category = "Цветокоррекция"
+description = "Повышение чёткости и микроконтраста (unsharp mask) для хрустящей картинки."
+shader_glsl = "shader.glsl"
+shader_wgsl = "shader.wgsl"
+
+[[params]]
+key = "amount"
+label = "Резкость"
+default = 0.65
+min = 0.0
+max = 2.0
+step = 0.05
+
+[[params]]
+key = "contrast_boost"
+label = "Локальный контраст"
+default = 0.12
+min = 0.0
+max = 0.5
+step = 0.02

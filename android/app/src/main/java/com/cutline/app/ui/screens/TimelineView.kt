@@ -13,6 +13,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -30,8 +31,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.CompareArrows
 import androidx.compose.material.icons.automirrored.outlined.VolumeOff
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
+import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -828,6 +831,63 @@ fun TimelineView(
                                                     }
                                                 }
                                             }
+                                            if (track.kind == FfiTrackKind.VIDEO && track.clips.size >= 2) {
+                                                val minSeamClipWidthPx = with(density) { 32.dp.toPx() }
+                                                val seamHitboxDp = 36.dp
+                                                val seamHitboxPx = with(density) { seamHitboxDp.toPx() }
+                                                val rowHeightPx = with(density) { rowHeight.toPx() }
+                                                val clipWidthsById = track.clips.associate { c ->
+                                                    val s = c.timelineStartMs.toLong()
+                                                    val e = s + c.timelineDurationMs.toLong()
+                                                    c.id to (timeToX(e) - timeToX(s))
+                                                }
+                                                val seams = TimelineMath.findTransitionSeams(
+                                                    clips = track.clips.map { c ->
+                                                        TimelineMath.TransitionSeamInput(
+                                                            id = c.id,
+                                                            timelineStartMs = c.timelineStartMs.toLong(),
+                                                            timelineDurationMs = c.timelineDurationMs.toLong(),
+                                                            hasTransitionIn = c.transitionIn != null,
+                                                        )
+                                                    },
+                                                    toleranceMs = 60L,
+                                                )
+                                                seams.forEach { seam ->
+                                                    val leftW = clipWidthsById[seam.leftClipId] ?: 0f
+                                                    val rightW = clipWidthsById[seam.rightClipId] ?: 0f
+                                                    val shouldShow = TimelineMath.shouldShowTransitionSeamButton(
+                                                        leftWidthPx = leftW,
+                                                        rightWidthPx = rightW,
+                                                        leftClipId = seam.leftClipId,
+                                                        rightClipId = seam.rightClipId,
+                                                        selectedClipId = selectedClipId,
+                                                        draggingClipId = draggingClipId,
+                                                        minClipWidthPx = minSeamClipWidthPx,
+                                                    )
+                                                    if (shouldShow) {
+                                                        val seamX = timeToX(seam.seamTimeMs)
+                                                        if (seamX in (-seamHitboxPx)..(viewportWidthPx + seamHitboxPx)) {
+                                                            TransitionSeamButton(
+                                                                hasTransition = seam.hasTransition,
+                                                                onClick = {
+                                                                    haptic.performHapticFeedback(
+                                                                        HapticFeedbackType.TextHandleMove,
+                                                                    )
+                                                                    onOpenClipTransition(seam.rightClipId)
+                                                                },
+                                                                modifier = Modifier
+                                                                    .offset {
+                                                                        IntOffset(
+                                                                            (seamX - seamHitboxPx / 2f).roundToInt(),
+                                                                            ((rowHeightPx - seamHitboxPx) / 2f).roundToInt(),
+                                                                        )
+                                                                    }
+                                                                    .zIndex(7f),
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -872,6 +932,48 @@ fun TimelineView(
                     start = Offset(viewportCenterPx, capHeight),
                     end = Offset(viewportCenterPx, size.height),
                     strokeWidth = 1.5.dp.toPx(),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TransitionSeamButton(
+    hasTransition: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val currentOnClick by rememberUpdatedState(onClick)
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .size(36.dp)
+            .pointerInput(hasTransition) {
+                detectTapGestures {
+                    currentOnClick()
+                }
+            },
+    ) {
+        Surface(
+            shape = RoundedCornerShape(6.dp),
+            color = if (hasTransition) CutlinePalette.AccentPrimary else CutlinePalette.SurfaceCard,
+            border = BorderStroke(
+                width = 1.dp,
+                color = if (hasTransition) CutlinePalette.AccentPrimary else CutlinePalette.BorderSubtle,
+            ),
+            modifier = Modifier.size(22.dp),
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = if (hasTransition) {
+                        Icons.AutoMirrored.Outlined.CompareArrows
+                    } else {
+                        Icons.Outlined.Add
+                    },
+                    contentDescription = if (hasTransition) "Изменить переход" else "Добавить переход",
+                    tint = if (hasTransition) CutlinePalette.BgCanvas else CutlinePalette.TextPrimary,
+                    modifier = Modifier.size(14.dp),
                 )
             }
         }

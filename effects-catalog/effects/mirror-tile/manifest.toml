@@ -1,0 +1,24 @@
+id = "mirror-tile"
+name = "Зеркало / Отражение"
+kind = "effect"
+version = "1.0.0"
+category = "Стилизация"
+description = "Зеркальное отражение (0=выкл, 1=гориз., 2=верт., 3=калейдоскоп 4x) со сдвигом."
+shader_glsl = "shader.glsl"
+shader_wgsl = "shader.wgsl"
+
+[[params]]
+key = "mode"
+label = "Режим (0-3)"
+default = 1.0
+min = 0.0
+max = 3.0
+step = 1.0
+
+[[params]]
+key = "offset"
+label = "Сдвиг центра"
+default = 0.0
+min = -0.5
+max = 0.5
+step = 0.02

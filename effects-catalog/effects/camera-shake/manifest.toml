@@ -1,0 +1,40 @@
+id = "camera-shake"
+name = "Тряска камеры (Shake)"
+kind = "effect"
+version = "1.0.0"
+category = "Движение"
+description = "Процедурное покачивание и вибрация камеры с авто-зумом краёв."
+shader_glsl = "shader.glsl"
+shader_wgsl = "shader.wgsl"
+
+[[params]]
+key = "amplitude"
+label = "Амплитуда"
+default = 0.02
+min = 0.0
+max = 0.07
+step = 0.005
+
+[[params]]
+key = "frequency"
+label = "Частота"
+default = 10.0
+min = 1.0
+max = 35.0
+step = 1.0
+
+[[params]]
+key = "rotation_amt"
+label = "Амплитуда наклона (°)"
+default = 1.5
+min = 0.0
+max = 8.0
+step = 0.5
+
+[[params]]
+key = "zoom_fix"
+label = "Авто-зум краёв"
+default = 1.15
+min = 1.0
+max = 1.4
+step = 0.05

@@ -267,6 +267,57 @@ fun EffectsStoreSheet(
             val filteredEntries = remember(catalog, targetKind) {
                 catalog?.packages?.filter { it.kind == targetKind }.orEmpty()
             }
+            val missingEntries = remember(filteredEntries, installedIds) {
+                filteredEntries.filter { it.id !in installedIds }
+            }
+            val isBatchBusy = remember(missingEntries, busyIds) {
+                missingEntries.any { it.id in busyIds }
+            }
+
+            if (missingEntries.isNotEmpty()) {
+                FilledTonalButton(
+                    onClick = {
+                        scope.launch {
+                            catalogError = null
+                            for (entry in missingEntries) {
+                                busyIds = busyIds + entry.id
+                                repository.downloadPackage(entry)
+                                    .onSuccess {
+                                        installedIds = repository
+                                            .listInstalledPackages()
+                                            .map { it.manifest.id }
+                                            .toSet()
+                                        totalBytes = repository.getTotalInstalledBytes()
+                                        onPackagesChanged()
+                                    }
+                                    .onFailure { err ->
+                                        catalogError = "Ошибка загрузки ${entry.name}: ${err.message}"
+                                    }
+                                busyIds = busyIds - entry.id
+                            }
+                        }
+                    },
+                    enabled = !isBatchBusy && !isLoadingCatalog,
+                    shape = RoundedCornerShape(CutlineRadius.Pill),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.CloudDownload,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = if (isBatchBusy) {
+                            " Скачивание…"
+                        } else {
+                            " Скачать всё в категории (${missingEntries.size})"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            }
 
             if (filteredEntries.isEmpty() && !isLoadingCatalog) {
                 Surface(

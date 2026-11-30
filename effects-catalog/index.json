@@ -2,32 +2,32 @@
   "schema_version": 1,
   "packages": [
     {
-      "id": "color-basic",
-      "name": "Базовая ЦК",
+      "id": "blur-gaussian",
+      "name": "Размытие (Blur)",
       "kind": "effect",
-      "description": "Экспозиция, контраст, насыщенность и цветовая температура в реальном времени.",
+      "description": "Мягкое настраиваемое размытие для фонов, интро и текстовых подложек.",
       "version": "1.0.0",
-      "size_bytes": 2670,
+      "size_bytes": 3680,
       "files": [
-        "effects/color-basic/manifest.toml",
-        "effects/color-basic/shader.glsl",
-        "effects/color-basic/shader.wgsl"
-      ],
-      "category": "Цветокоррекция"
-    },
-    {
-      "id": "vignette",
-      "name": "Виньетка",
-      "kind": "effect",
-      "description": "Плавное затемнение краёв кадра для акцента на центре композиции.",
-      "version": "1.0.0",
-      "size_bytes": 2261,
-      "files": [
-        "effects/vignette/manifest.toml",
-        "effects/vignette/shader.glsl",
-        "effects/vignette/shader.wgsl"
+        "effects/blur-gaussian/manifest.toml",
+        "effects/blur-gaussian/shader.glsl",
+        "effects/blur-gaussian/shader.wgsl"
       ],
       "category": "Оптика"
+    },
+    {
+      "id": "camera-shake",
+      "name": "Тряска камеры (Shake)",
+      "kind": "effect",
+      "description": "Процедурное покачивание и вибрация камеры с авто-зумом краёв.",
+      "version": "1.0.0",
+      "size_bytes": 3481,
+      "files": [
+        "effects/camera-shake/manifest.toml",
+        "effects/camera-shake/shader.glsl",
+        "effects/camera-shake/shader.wgsl"
+      ],
+      "category": "Движение"
     },
     {
       "id": "chromatic-lite",
@@ -42,6 +42,20 @@
         "effects/chromatic-lite/shader.wgsl"
       ],
       "category": "Стилизация"
+    },
+    {
+      "id": "color-basic",
+      "name": "Базовая ЦК",
+      "kind": "effect",
+      "description": "Экспозиция, контраст, насыщенность и цветовая температура в реальном времени.",
+      "version": "1.0.0",
+      "size_bytes": 2670,
+      "files": [
+        "effects/color-basic/manifest.toml",
+        "effects/color-basic/shader.glsl",
+        "effects/color-basic/shader.wgsl"
+      ],
+      "category": "Цветокоррекция"
     },
     {
       "id": "film-bw",
@@ -72,32 +86,74 @@
       "category": "Свет"
     },
     {
-      "id": "flash-white",
-      "name": "Белая вспышка",
-      "kind": "transition",
-      "description": "Мощная белая вспышка на стыке клипов, идеальна для эдитов под биты.",
+      "id": "mirror-tile",
+      "name": "Зеркало / Отражение",
+      "kind": "effect",
+      "description": "Зеркальное отражение (0=выкл, 1=гориз., 2=верт., 3=калейдоскоп 4x) со сдвигом.",
       "version": "1.0.0",
-      "size_bytes": 2133,
+      "size_bytes": 2932,
       "files": [
-        "effects/flash-white/manifest.toml",
-        "effects/flash-white/shader.glsl",
-        "effects/flash-white/shader.wgsl"
+        "effects/mirror-tile/manifest.toml",
+        "effects/mirror-tile/shader.glsl",
+        "effects/mirror-tile/shader.wgsl"
       ],
-      "category": "Биты / Динамика"
+      "category": "Стилизация"
     },
     {
-      "id": "zoom-punch",
-      "name": "Зум-удар",
-      "kind": "transition",
-      "description": "Энергичный импульсный зум с лёгким радиальным смещением на стыке.",
+      "id": "pixelate-mosaic",
+      "name": "Пикселизация",
+      "kind": "effect",
+      "description": "Стилизованный эффект мозаики и крупной пиксельной сетки.",
       "version": "1.0.0",
-      "size_bytes": 2657,
+      "size_bytes": 2307,
       "files": [
-        "effects/zoom-punch/manifest.toml",
-        "effects/zoom-punch/shader.glsl",
-        "effects/zoom-punch/shader.wgsl"
+        "effects/pixelate-mosaic/manifest.toml",
+        "effects/pixelate-mosaic/shader.glsl",
+        "effects/pixelate-mosaic/shader.wgsl"
       ],
-      "category": "Биты / Динамика"
+      "category": "Стилизация"
+    },
+    {
+      "id": "sharpen-clarity",
+      "name": "Резкость / Чёткость",
+      "kind": "effect",
+      "description": "Повышение чёткости и микроконтраста (unsharp mask) для хрустящей картинки.",
+      "version": "1.0.0",
+      "size_bytes": 3045,
+      "files": [
+        "effects/sharpen-clarity/manifest.toml",
+        "effects/sharpen-clarity/shader.glsl",
+        "effects/sharpen-clarity/shader.wgsl"
+      ],
+      "category": "Цветокоррекция"
+    },
+    {
+      "id": "vhs-retro",
+      "name": "VHS / Ретро",
+      "kind": "effect",
+      "description": "Ретро-кассета: сканлайны, смещение цветности, аналоговое зерно и виньетка.",
+      "version": "1.0.0",
+      "size_bytes": 3982,
+      "files": [
+        "effects/vhs-retro/manifest.toml",
+        "effects/vhs-retro/shader.glsl",
+        "effects/vhs-retro/shader.wgsl"
+      ],
+      "category": "Плёнка"
+    },
+    {
+      "id": "vignette",
+      "name": "Виньетка",
+      "kind": "effect",
+      "description": "Плавное затемнение краёв кадра для акцента на центре композиции.",
+      "version": "1.0.0",
+      "size_bytes": 2261,
+      "files": [
+        "effects/vignette/manifest.toml",
+        "effects/vignette/shader.glsl",
+        "effects/vignette/shader.wgsl"
+      ],
+      "category": "Оптика"
     },
     {
       "id": "fade-black",
@@ -114,12 +170,96 @@
       "category": "Базовые"
     },
     {
+      "id": "flash-color",
+      "name": "Цветная вспышка",
+      "kind": "transition",
+      "description": "Настраиваемая вспышка любого оттенка (красная, синяя, неоновая и т.д.) на стыке.",
+      "version": "1.0.0",
+      "size_bytes": 3110,
+      "files": [
+        "effects/flash-color/manifest.toml",
+        "effects/flash-color/shader.glsl",
+        "effects/flash-color/shader.wgsl"
+      ],
+      "category": "Биты / Динамика"
+    },
+    {
+      "id": "flash-white",
+      "name": "Белая вспышка",
+      "kind": "transition",
+      "description": "Мощная белая вспышка на стыке клипов, идеальна для эдитов под биты.",
+      "version": "1.0.0",
+      "size_bytes": 2133,
+      "files": [
+        "effects/flash-white/manifest.toml",
+        "effects/flash-white/shader.glsl",
+        "effects/flash-white/shader.wgsl"
+      ],
+      "category": "Биты / Динамика"
+    },
+    {
+      "id": "glitch-hit",
+      "name": "Глитч-удар",
+      "kind": "transition",
+      "description": "Резкий цифровой глитч со смещением горизонтальных полос и RGB-каналов на стыке.",
+      "version": "1.0.0",
+      "size_bytes": 4076,
+      "files": [
+        "effects/glitch-hit/manifest.toml",
+        "effects/glitch-hit/shader.glsl",
+        "effects/glitch-hit/shader.wgsl"
+      ],
+      "category": "Биты / Динамика"
+    },
+    {
+      "id": "radial-wipe",
+      "name": "Круговой срез (Шторка)",
+      "kind": "transition",
+      "description": "Круговое раскрытие или сужение шторки из центра с мягким краем.",
+      "version": "1.0.0",
+      "size_bytes": 2898,
+      "files": [
+        "effects/radial-wipe/manifest.toml",
+        "effects/radial-wipe/shader.glsl",
+        "effects/radial-wipe/shader.wgsl"
+      ],
+      "category": "Базовые"
+    },
+    {
+      "id": "rgb-impact",
+      "name": "RGB-импульс",
+      "kind": "transition",
+      "description": "Короткий удар с расхождением RGB-каналов и микро-зумом под бит.",
+      "version": "1.0.0",
+      "size_bytes": 3007,
+      "files": [
+        "effects/rgb-impact/manifest.toml",
+        "effects/rgb-impact/shader.glsl",
+        "effects/rgb-impact/shader.wgsl"
+      ],
+      "category": "Биты / Динамика"
+    },
+    {
+      "id": "shake-cut",
+      "name": "Тряска на стыке",
+      "kind": "transition",
+      "description": "Резкая камерная тряска вокруг склейки с кривой затухания и авто-зумом.",
+      "version": "1.1.0",
+      "size_bytes": 3050,
+      "files": [
+        "effects/shake-cut/manifest.toml",
+        "effects/shake-cut/shader.glsl",
+        "effects/shake-cut/shader.wgsl"
+      ],
+      "category": "Биты / Динамика"
+    },
+    {
       "id": "slide-push",
       "name": "Сдвиг",
       "kind": "transition",
-      "description": "Скоростной сдвиг кадра: 0=влево, 1=вправо, 2=вверх, 3=вниз.",
-      "version": "1.0.0",
-      "size_bytes": 2683,
+      "description": "Скоростной сдвиг кадра (0=влево, 1=вправо, 2=вверх, 3=вниз) с кривой и смазом.",
+      "version": "1.1.0",
+      "size_bytes": 3749,
       "files": [
         "effects/slide-push/manifest.toml",
         "effects/slide-push/shader.glsl",
@@ -128,16 +268,58 @@
       "category": "Движение"
     },
     {
-      "id": "shake-cut",
-      "name": "Тряска на стыке",
+      "id": "spin-whip",
+      "name": "Вращение (Spin)",
       "kind": "transition",
-      "description": "Резкая камерная тряска вокруг склейки для агрессивного ритмичного монтажа.",
+      "description": "Резкий поворот кадра со смазом и авто-зумом, убирающим чёрные углы.",
       "version": "1.0.0",
-      "size_bytes": 2494,
+      "size_bytes": 4323,
       "files": [
-        "effects/shake-cut/manifest.toml",
-        "effects/shake-cut/shader.glsl",
-        "effects/shake-cut/shader.wgsl"
+        "effects/spin-whip/manifest.toml",
+        "effects/spin-whip/shader.glsl",
+        "effects/spin-whip/shader.wgsl"
+      ],
+      "category": "Движение"
+    },
+    {
+      "id": "whip-pan",
+      "name": "Хлёсткий сдвиг (Whip Pan)",
+      "kind": "transition",
+      "description": "Быстрый сдвиг с направленным motion blur: 0=влево, 1=вправо, 2=вверх, 3=вниз.",
+      "version": "1.0.0",
+      "size_bytes": 3584,
+      "files": [
+        "effects/whip-pan/manifest.toml",
+        "effects/whip-pan/shader.glsl",
+        "effects/whip-pan/shader.wgsl"
+      ],
+      "category": "Движение"
+    },
+    {
+      "id": "zoom-blur-in",
+      "name": "Зум с размытием",
+      "kind": "transition",
+      "description": "Радиальный motion-blur зум на стыке клипов для динамичных эдитов.",
+      "version": "1.0.0",
+      "size_bytes": 3081,
+      "files": [
+        "effects/zoom-blur-in/manifest.toml",
+        "effects/zoom-blur-in/shader.glsl",
+        "effects/zoom-blur-in/shader.wgsl"
+      ],
+      "category": "Биты / Динамика"
+    },
+    {
+      "id": "zoom-punch",
+      "name": "Зум-удар",
+      "kind": "transition",
+      "description": "Энергичный импульсный зум с лёгким радиальным смещением и кривой ускорения на стыке.",
+      "version": "1.1.0",
+      "size_bytes": 2952,
+      "files": [
+        "effects/zoom-punch/manifest.toml",
+        "effects/zoom-punch/shader.glsl",
+        "effects/zoom-punch/shader.wgsl"
       ],
       "category": "Биты / Динамика"
     }

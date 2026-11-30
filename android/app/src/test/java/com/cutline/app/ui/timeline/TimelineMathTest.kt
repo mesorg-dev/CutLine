@@ -138,4 +138,88 @@ class TimelineMathTest {
             TimelineMath.formatClipDisplayName(null),
         )
     }
+
+    @Test
+    fun findTransitionSeamsDetectsAdjacentPairsAndHidesOnSelectionOrNarrowClips() {
+        val clips = listOf(
+            TimelineMath.TransitionSeamInput("c1", timelineStartMs = 0L, timelineDurationMs = 1500L, hasTransitionIn = false),
+            TimelineMath.TransitionSeamInput("c2", timelineStartMs = 1520L, timelineDurationMs = 2000L, hasTransitionIn = true),
+            TimelineMath.TransitionSeamInput("c3", timelineStartMs = 3800L, timelineDurationMs = 1200L, hasTransitionIn = false),
+            TimelineMath.TransitionSeamInput("c4", timelineStartMs = 5000L, timelineDurationMs = 1000L, hasTransitionIn = false),
+        )
+        val seams = TimelineMath.findTransitionSeams(clips, toleranceMs = 60L)
+        assertEquals(2, seams.size)
+        assertEquals("c1", seams[0].leftClipId)
+        assertEquals("c2", seams[0].rightClipId)
+        assertEquals(1520L, seams[0].seamTimeMs)
+        assertTrue(seams[0].hasTransition)
+
+        assertEquals("c3", seams[1].leftClipId)
+        assertEquals("c4", seams[1].rightClipId)
+        assertEquals(5000L, seams[1].seamTimeMs)
+        assertFalse(seams[1].hasTransition)
+
+        assertTrue(
+            TimelineMath.shouldShowTransitionSeamButton(
+                leftWidthPx = 120f,
+                rightWidthPx = 140f,
+                leftClipId = "c1",
+                rightClipId = "c2",
+                selectedClipId = "c4",
+                draggingClipId = null,
+                minClipWidthPx = 96f,
+            ),
+        )
+        assertFalse(
+            TimelineMath.shouldShowTransitionSeamButton(
+                leftWidthPx = 80f,
+                rightWidthPx = 140f,
+                leftClipId = "c1",
+                rightClipId = "c2",
+                selectedClipId = null,
+                draggingClipId = null,
+                minClipWidthPx = 96f,
+            ),
+        )
+        assertFalse(
+            TimelineMath.shouldShowTransitionSeamButton(
+                leftWidthPx = 140f,
+                rightWidthPx = 140f,
+                leftClipId = "c1",
+                rightClipId = "c2",
+                selectedClipId = "c2",
+                draggingClipId = null,
+                minClipWidthPx = 96f,
+            ),
+        )
+    }
+
+    @Test
+    fun clampTransformValuesEnforcesBoundsAndHandlesNonFiniteInputs() {
+        val clamped = TimelineMath.clampTransformValues(
+            offsetX = 4.5f,
+            offsetY = -3.2f,
+            scale = 0.01f,
+            rotationDeg = 500f,
+            opacity = 1.8f,
+        )
+        assertEquals(2.0f, clamped[0], 0.0001f)
+        assertEquals(-2.0f, clamped[1], 0.0001f)
+        assertEquals(0.1f, clamped[2], 0.0001f)
+        assertEquals(360.0f, clamped[3], 0.0001f)
+        assertEquals(1.0f, clamped[4], 0.0001f)
+
+        val fallback = TimelineMath.clampTransformValues(
+            offsetX = Float.NaN,
+            offsetY = Float.POSITIVE_INFINITY,
+            scale = Float.NaN,
+            rotationDeg = Float.NEGATIVE_INFINITY,
+            opacity = Float.NaN,
+        )
+        assertEquals(0.0f, fallback[0], 0.0001f)
+        assertEquals(0.0f, fallback[1], 0.0001f)
+        assertEquals(1.0f, fallback[2], 0.0001f)
+        assertEquals(0.0f, fallback[3], 0.0001f)
+        assertEquals(1.0f, fallback[4], 0.0001f)
+    }
 }

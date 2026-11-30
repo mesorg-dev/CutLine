@@ -10,12 +10,15 @@ pub use effects::{
 };
 pub use error::CoreError;
 pub use models::{
-    BeatTrackState, BitrateMode, ClipSegment, EffectInstance, ExportConfig, ExportFormat,
-    MediaAsset, MediaKind, Project, ProjectMeta, ProxyConfig, ProxyQuality, ProxyResolution,
-    Resolution, ResolutionPreset, ResolutionPresetSpec, TimelineClip, Track, TrackKind,
-    TransitionRef, VideoCodec, WorkArea, DEFAULT_AUDIO_BITRATE_KBPS, DEFAULT_BEAT_MIN_INTERVAL_MS,
-    DEFAULT_BEAT_SENSITIVITY, DEFAULT_PROXY_KEYFRAME_INTERVAL_MS, MAX_CLIP_SPEED, MAX_DIMENSION,
-    MAX_EDIT_CLIP_SPEED, MAX_FPS, MIN_CLIP_SPEED, MIN_DIMENSION, MIN_EDIT_CLIP_SPEED, MIN_FPS,
+    BeatTrackState, BitrateMode, ClipSegment, ClipTransform, EffectInstance, ExportConfig,
+    ExportFormat, MediaAsset, MediaKind, Project, ProjectMeta, ProxyConfig, ProxyQuality,
+    ProxyResolution, Resolution, ResolutionPreset, ResolutionPresetSpec, TimelineClip, Track,
+    TrackKind, TransitionRef, VideoCodec, WorkArea, DEFAULT_AUDIO_BITRATE_KBPS,
+    DEFAULT_BEAT_MIN_INTERVAL_MS, DEFAULT_BEAT_SENSITIVITY, DEFAULT_PROXY_KEYFRAME_INTERVAL_MS,
+    MAX_CLIP_SPEED, MAX_DIMENSION, MAX_EDIT_CLIP_SPEED, MAX_FPS, MAX_TRANSFORM_OFFSET,
+    MAX_TRANSFORM_OPACITY, MAX_TRANSFORM_ROTATION_DEG, MAX_TRANSFORM_SCALE, MIN_CLIP_SPEED,
+    MIN_DIMENSION, MIN_EDIT_CLIP_SPEED, MIN_FPS, MIN_TRANSFORM_OFFSET, MIN_TRANSFORM_OPACITY,
+    MIN_TRANSFORM_ROTATION_DEG, MIN_TRANSFORM_SCALE,
 };
 pub use project::{
     core_version, create_project, deserialize_project, recommended_bitrate_kbps,
@@ -25,11 +28,11 @@ pub use timeline::{
     add_clip_effect, add_clip_to_track, add_media_asset, add_segment, add_segment_to_timeline,
     add_track, clamp_transition_duration_ms, clear_clip_transition_in, clear_work_area, delete_clip,
     delete_segment, delete_track, duplicate_clip, frame_duration_ms, move_clip, quantize_to_frame,
-    remove_clip_effect, set_asset_proxy_path, set_asset_waveform_peaks, set_clip_effect_param,
-    set_clip_speed, set_clip_transition_in, set_work_area, snap_time, split_clip,
-    toggle_clip_effect, toggle_track_mute, total_timeline_duration_ms, trim_clip,
-    update_proxy_config, EditFeedback, ProjectHistory, SnapResult, SnapTarget, TrimEdge,
-    MAX_HISTORY_STEPS, MIN_TRANSITION_DURATION_MS,
+    remove_clip_effect, reset_clip_transform, set_asset_proxy_path, set_asset_waveform_peaks,
+    set_clip_effect_param, set_clip_speed, set_clip_transform, set_clip_transition_in,
+    set_work_area, snap_time, split_clip, toggle_clip_effect, toggle_track_mute,
+    total_timeline_duration_ms, trim_clip, update_proxy_config, EditFeedback, ProjectHistory,
+    SnapResult, SnapTarget, TrimEdge, MAX_HISTORY_STEPS, MIN_TRANSITION_DURATION_MS,
 };
 
 #[cfg(test)]
@@ -765,7 +768,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", index_path.display()));
         let catalog = parse_catalog_index(&index_json).expect("index.json must parse cleanly");
 
-        assert_eq!(catalog.packages.len(), 10);
+        assert_eq!(catalog.packages.len(), 23);
         let effect_count = catalog
             .packages
             .iter()
@@ -776,8 +779,8 @@ mod tests {
             .iter()
             .filter(|p| p.kind == EffectKind::Transition)
             .count();
-        assert_eq!(effect_count, 5);
-        assert_eq!(transition_count, 5);
+        assert_eq!(effect_count, 11);
+        assert_eq!(transition_count, 12);
 
         for entry in &catalog.packages {
             let mut total_bytes = 0_u64;
@@ -817,6 +820,7 @@ mod tests {
                 .join(&entry.id)
                 .join(&manifest.shader_glsl);
             let glsl_src = fs::read_to_string(&glsl_path).expect("shader.glsl must exist");
+            assert!(glsl_src.contains("#version 300 es"));
             assert!(glsl_src.contains("uTexSampler"));
             assert!(glsl_src.contains("outColor"));
 
@@ -952,5 +956,75 @@ step = 0.1
         assert_eq!(project.tracks[0].clips[0].effects.len(), 1);
         assert!(history.undo(&mut project));
         assert!(project.tracks[0].clips[0].transition_in.is_some());
+    }
+
+    #[test]
+    fn clip_transform_clamp_reset_backwards_compat_and_undo_work() {
+        let (mut project, video_asset, _) = test_project_with_video_and_audio_assets();
+        let v1 = project.tracks[0].id.clone();
+        let clip_id =
+            add_clip_to_track(&mut project, &v1, &video_asset, Some(0), 0, 4000, 1.0).unwrap();
+
+        assert!(project.tracks[0].clips[0].transform.is_identity());
+
+        // Old .cutline.json without "transform" key deserializes cleanly with identity defaults
+        let legacy_json = serialize_project(&project)
+            .unwrap()
+            .replace(",\n          \"transform\": {\n            \"offset_x\": 0.0,\n            \"offset_y\": 0.0,\n            \"scale\": 1.0,\n            \"rotation_deg\": 0.0,\n            \"opacity\": 1.0\n          }", "");
+        let parsed_legacy = deserialize_project(&legacy_json).unwrap();
+        assert!(parsed_legacy.tracks[0].clips[0].transform.is_identity());
+
+        let mut history = ProjectHistory::new();
+        history.push_snapshot(project.clone());
+
+        // Out-of-range finite values are clamped to supported bounds
+        let clamped = set_clip_transform(
+            &mut project,
+            &clip_id,
+            ClipTransform {
+                offset_x: 9.0,
+                offset_y: -9.0,
+                scale: 0.01,
+                rotation_deg: 720.0,
+                opacity: 2.5,
+            },
+        )
+        .unwrap();
+        assert_eq!(clamped.offset_x, MAX_TRANSFORM_OFFSET);
+        assert_eq!(clamped.offset_y, MIN_TRANSFORM_OFFSET);
+        assert_eq!(clamped.scale, MIN_TRANSFORM_SCALE);
+        assert_eq!(clamped.rotation_deg, MAX_TRANSFORM_ROTATION_DEG);
+        assert_eq!(clamped.opacity, MAX_TRANSFORM_OPACITY);
+        assert!(!project.tracks[0].clips[0].transform.is_identity());
+
+        // Non-finite transform values are rejected
+        assert!(matches!(
+            set_clip_transform(
+                &mut project,
+                &clip_id,
+                ClipTransform {
+                    offset_x: f32::NAN,
+                    ..ClipTransform::default()
+                }
+            ),
+            Err(CoreError::InvalidEffectParam { .. })
+        ));
+
+        // Duplicate preserves transform, reset restores identity, Undo/Redo restores values
+        let dup_id = duplicate_clip(&mut project, &clip_id).unwrap();
+        assert_eq!(project.tracks[0].clips[1].transform, clamped);
+
+        history.push_snapshot(project.clone());
+        reset_clip_transform(&mut project, &clip_id).unwrap();
+        assert!(project.tracks[0].clips[0].transform.is_identity());
+
+        assert!(history.undo(&mut project));
+        assert_eq!(project.tracks[0].clips[0].transform, clamped);
+        assert!(history.redo(&mut project));
+        assert!(project.tracks[0].clips[0].transform.is_identity());
+        assert_eq!(
+            project.tracks[0].clips.iter().find(|c| c.id == dup_id).unwrap().transform,
+            clamped
+        );
     }
 }

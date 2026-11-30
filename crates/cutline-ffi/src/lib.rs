@@ -12,18 +12,21 @@ use cutline_core::{
     delete_clip as core_delete_clip, delete_segment as core_delete_segment,
     delete_track as core_delete_track, deserialize_project, duplicate_clip as core_duplicate_clip,
     move_clip as core_move_clip, parse_catalog_index, parse_effect_manifest,
-    recommended_bitrate_kbps, remove_clip_effect as core_remove_clip_effect, serialize_project,
+    recommended_bitrate_kbps, remove_clip_effect as core_remove_clip_effect,
+    reset_clip_transform as core_reset_clip_transform, serialize_project,
     set_asset_proxy_path as core_set_asset_proxy_path,
     set_asset_waveform_peaks as core_set_waveform,
     set_clip_effect_param as core_set_clip_effect_param, set_clip_speed as core_set_clip_speed,
+    set_clip_transform as core_set_clip_transform,
     set_clip_transition_in as core_set_clip_transition_in, set_work_area as core_set_work_area,
     split_clip as core_split_clip, toggle_clip_effect as core_toggle_clip_effect,
     toggle_track_mute as core_toggle_track_mute, total_timeline_duration_ms,
     trim_clip as core_trim_clip, update_proxy_config as core_update_proxy_config, BitrateMode,
-    CatalogEntry, CatalogIndex, ClipSegment, CoreError, EditFeedback, EffectInstance, EffectKind,
-    EffectManifest, EffectParamSpec, ExportConfig, ExportFormat, MediaAsset, MediaKind, Project,
-    ProjectHistory, ProxyConfig, ProxyQuality, ProxyResolution, Resolution, ResolutionPresetSpec,
-    TimelineClip, Track, TrackKind, TransitionRef, TrimEdge, VideoCodec, WorkArea,
+    CatalogEntry, CatalogIndex, ClipSegment, ClipTransform, CoreError, EditFeedback,
+    EffectInstance, EffectKind, EffectManifest, EffectParamSpec, ExportConfig, ExportFormat,
+    MediaAsset, MediaKind, Project, ProjectHistory, ProxyConfig, ProxyQuality, ProxyResolution,
+    Resolution, ResolutionPresetSpec, TimelineClip, Track, TrackKind, TransitionRef, TrimEdge,
+    VideoCodec, WorkArea,
 };
 
 uniffi::setup_scaffolding!();
@@ -583,6 +586,39 @@ impl From<&TransitionRef> for FfiTransitionRef {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct FfiClipTransform {
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub scale: f32,
+    pub rotation_deg: f32,
+    pub opacity: f32,
+}
+
+impl From<ClipTransform> for FfiClipTransform {
+    fn from(value: ClipTransform) -> Self {
+        Self {
+            offset_x: value.offset_x,
+            offset_y: value.offset_y,
+            scale: value.scale,
+            rotation_deg: value.rotation_deg,
+            opacity: value.opacity,
+        }
+    }
+}
+
+impl From<FfiClipTransform> for ClipTransform {
+    fn from(value: FfiClipTransform) -> Self {
+        Self {
+            offset_x: value.offset_x,
+            offset_y: value.offset_y,
+            scale: value.scale,
+            rotation_deg: value.rotation_deg,
+            opacity: value.opacity,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct FfiTimelineClip {
     pub id: String,
@@ -594,6 +630,7 @@ pub struct FfiTimelineClip {
     pub speed: f32,
     pub transition_in: Option<FfiTransitionRef>,
     pub effects: Vec<FfiEffectInstance>,
+    pub transform: FfiClipTransform,
 }
 
 impl From<&TimelineClip> for FfiTimelineClip {
@@ -608,6 +645,7 @@ impl From<&TimelineClip> for FfiTimelineClip {
             speed: clip.speed,
             transition_in: clip.transition_in.as_ref().map(Into::into),
             effects: clip.effects.iter().map(Into::into).collect(),
+            transform: clip.transform.into(),
         }
     }
 }
@@ -1330,6 +1368,39 @@ impl EditorSession {
         Ok(())
     }
 
+    /// Updates spatial transform and opacity on `clip_id`, supporting gesture coalescing via `record_history`.
+    pub fn set_clip_transform(
+        &self,
+        clip_id: String,
+        transform: FfiClipTransform,
+        record_history: bool,
+    ) -> Result<(), FfiError> {
+        let mut guard = self.lock_inner();
+        let snapshot = if record_history {
+            Some(guard.project.clone())
+        } else {
+            None
+        };
+        core_set_clip_transform(&mut guard.project, &clip_id, transform.into())?;
+        if let Some(before) = snapshot {
+            guard.history.push_snapshot(before);
+        } else {
+            guard.history.ensure_gesture_committed();
+        }
+        guard.timeline_revision = guard.timeline_revision.saturating_add(1);
+        Ok(())
+    }
+
+    /// Resets spatial transform and opacity on `clip_id` back to identity defaults.
+    pub fn reset_clip_transform(&self, clip_id: String) -> Result<(), FfiError> {
+        let mut guard = self.lock_inner();
+        let snapshot = guard.project.clone();
+        core_reset_clip_transform(&mut guard.project, &clip_id)?;
+        guard.history.push_snapshot(snapshot);
+        guard.timeline_revision = guard.timeline_revision.saturating_add(1);
+        Ok(())
+    }
+
     /// Undoes the last timeline mutation.
     pub fn undo(&self) -> bool {
         let mut guard = self.lock_inner();
@@ -1540,11 +1611,35 @@ mod tests {
             "flash-white"
         );
         session.clear_clip_transition_in(first_clip_id.clone()).unwrap();
-        session.remove_clip_effect(first_clip_id, fx_id).unwrap();
+        session.remove_clip_effect(first_clip_id.clone(), fx_id).unwrap();
+
+        // Transform gesture & reset roundtrip
+        session.begin_gesture();
+        session
+            .set_clip_transform(
+                first_clip_id.clone(),
+                FfiClipTransform {
+                    offset_x: 0.25,
+                    offset_y: -0.15,
+                    scale: 1.5,
+                    rotation_deg: 22.5,
+                    opacity: 0.8,
+                },
+                false,
+            )
+            .unwrap();
+        let xform = session.get_snapshot().tracks[0].clips[0].transform;
+        assert!((xform.scale - 1.5).abs() < 0.001);
+        session.reset_clip_transform(first_clip_id.clone()).unwrap();
+        assert!((session.get_snapshot().tracks[0].clips[0].transform.scale - 1.0).abs() < 0.001);
+        assert!(session.undo());
+        assert!((session.get_snapshot().tracks[0].clips[0].transform.scale - 1.5).abs() < 0.001);
+        assert!(session.undo());
+        assert!((session.get_snapshot().tracks[0].clips[0].transform.scale - 1.0).abs() < 0.001);
 
         let catalog_json = include_str!("../../../effects-catalog/index.json");
         let parsed_index = parse_catalog_index_json(catalog_json.to_string()).unwrap();
-        assert_eq!(parsed_index.packages.len(), 10);
+        assert_eq!(parsed_index.packages.len(), 23);
         let manifest_toml =
             include_str!("../../../effects-catalog/effects/color-basic/manifest.toml");
         let parsed_manifest = parse_effect_manifest_toml(manifest_toml.to_string()).unwrap();

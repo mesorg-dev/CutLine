@@ -4,9 +4,9 @@ use uuid::Uuid;
 
 use crate::error::CoreError;
 use crate::models::{
-    ClipSegment, EffectInstance, MediaAsset, MediaKind, Project, ProxyConfig, TimelineClip, Track,
-    TrackKind, TransitionRef, WorkArea, MAX_CLIP_SPEED, MAX_EDIT_CLIP_SPEED, MIN_CLIP_SPEED,
-    MIN_EDIT_CLIP_SPEED,
+    ClipSegment, ClipTransform, EffectInstance, MediaAsset, MediaKind, Project, ProxyConfig,
+    TimelineClip, Track, TrackKind, TransitionRef, WorkArea, MAX_CLIP_SPEED, MAX_EDIT_CLIP_SPEED,
+    MIN_CLIP_SPEED, MIN_EDIT_CLIP_SPEED,
 };
 use crate::project::{now_epoch_ms, validate_proxy_config};
 
@@ -373,6 +373,7 @@ pub fn add_clip_to_track(
         speed,
         transition_in: None,
         effects: Vec::new(),
+        transform: ClipTransform::default(),
     };
     let duration_ms = clip.timeline_duration_ms();
 
@@ -749,6 +750,36 @@ pub fn set_clip_transition_in(
     Ok(())
 }
 
+/// Sets spatial transform and opacity on `clip_id`, clamping finite values into valid ranges.
+pub fn set_clip_transform(
+    project: &mut Project,
+    clip_id: &str,
+    transform: ClipTransform,
+) -> Result<ClipTransform, CoreError> {
+    let clamped = transform.try_clamp().ok_or_else(|| CoreError::InvalidEffectParam {
+        key: "transform".to_string(),
+        reason: "transform fields must be finite numbers".to_string(),
+    })?;
+    let (track_idx, clip_idx) = find_clip_location(project, clip_id)?;
+    if project.tracks[track_idx].locked {
+        return Err(CoreError::TrackLocked(project.tracks[track_idx].id.clone()));
+    }
+    project.tracks[track_idx].clips[clip_idx].transform = clamped;
+    project.meta.updated_at_ms = now_epoch_ms();
+    Ok(clamped)
+}
+
+/// Resets spatial transform and opacity on `clip_id` back to identity defaults.
+pub fn reset_clip_transform(project: &mut Project, clip_id: &str) -> Result<(), CoreError> {
+    let (track_idx, clip_idx) = find_clip_location(project, clip_id)?;
+    if project.tracks[track_idx].locked {
+        return Err(CoreError::TrackLocked(project.tracks[track_idx].id.clone()));
+    }
+    project.tracks[track_idx].clips[clip_idx].transform = ClipTransform::default();
+    project.meta.updated_at_ms = now_epoch_ms();
+    Ok(())
+}
+
 /// Removes any incoming transition from `clip_id`.
 pub fn clear_clip_transition_in(project: &mut Project, clip_id: &str) -> Result<(), CoreError> {
     let (track_idx, clip_idx) = find_clip_location(project, clip_id)?;
@@ -811,6 +842,7 @@ pub fn split_clip(
         speed: clip.speed,
         transition_in: None,
         effects: clip.effects,
+        transform: clip.transform,
     };
 
     let track = &mut project.tracks[track_idx];
@@ -863,6 +895,7 @@ pub fn duplicate_clip(project: &mut Project, clip_id: &str) -> Result<String, Co
         speed: original.speed,
         transition_in: None,
         effects: original.effects,
+        transform: original.transform,
     };
 
     track.clips.push(duplicate);

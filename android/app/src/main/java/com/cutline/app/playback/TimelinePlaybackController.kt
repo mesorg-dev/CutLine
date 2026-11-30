@@ -38,6 +38,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import uniffi.cutline_ffi.FfiClipTransform
 import uniffi.cutline_ffi.FfiMediaAsset
 import uniffi.cutline_ffi.FfiTimelineClip
 import uniffi.cutline_ffi.FfiTimelineSnapshot
@@ -109,6 +110,7 @@ class TimelinePlaybackController(
     private var prerenderReady: PrerenderState.Ready? = null
     private var installedEffects: Map<String, InstalledEffectPackage> = emptyMap()
     private val liveEffectParams = ConcurrentHashMap<String, AtomicReference<FloatArray>>()
+    private val liveClipTransforms = ConcurrentHashMap<String, AtomicReference<FfiClipTransform>>()
     private var playbackJob: Job? = null
 
     private val scrubRequests = MutableStateFlow<ScrubRequest?>(null)
@@ -294,16 +296,53 @@ class TimelinePlaybackController(
         }
     }
 
+    /**
+     * Updates spatial transform & opacity in-place for zero-lag gesture/slider updates,
+     * attaching [TransformOpacityGlEffect] cleanly when leaving identity defaults.
+     */
+    fun updateLiveClipTransform(
+        clipId: String,
+        transform: FfiClipTransform,
+    ) {
+        if (isReleased) return
+        liveClipTransforms.getOrPut(clipId) { AtomicReference(transform) }.set(transform)
+
+        if (!_isPlaying.value) {
+            runOnMain {
+                val activeVideo = findActiveVideoClip(_playheadMs.value) ?: return@runOnMain
+                if (activeVideo.clip.id != clipId) return@runOnMain
+                val key = clipKey(activeVideo)
+                val clipOffsetMs =
+                    (activeVideo.sourcePosMs - activeVideo.clip.sourceInMs.toLong())
+                        .coerceAtLeast(0L)
+                if (activeVideoKey != key || !_videoSurfaceReady.value) {
+                    acquirePlayerForClip(
+                        activeVideo = activeVideo,
+                        key = key,
+                        clipOffsetMs = clipOffsetMs,
+                        playWhenReady = false,
+                        seekParameters = SeekParameters.EXACT,
+                    )
+                } else {
+                    val player = primaryPlayer ?: return@runOnMain
+                    player.setSeekParameters(SeekParameters.EXACT)
+                    player.seekTo(clipOffsetMs)
+                }
+            }
+        }
+    }
+
     private fun refreshInstalledEffectsLocked() {
         val repo = effectsRepository ?: return
         val loaded = repo.listInstalledPackages().associateBy { it.manifest.id }
         installedEffects = loaded
 
-        // Keep live AtomicReference map synchronized with clip parameters
+        // Keep live AtomicReference maps synchronized with clip parameters & transforms
         val current = snapshot ?: return
         for (track in current.tracks) {
             if (track.kind != FfiTrackKind.VIDEO) continue
             for (clip in track.clips) {
+                liveClipTransforms.getOrPut(clip.id) { AtomicReference(clip.transform) }.set(clip.transform)
                 for (inst in clip.effects) {
                     val pkg = loaded[inst.effectId] ?: continue
                     val packed = EffectChainBuilder.packParams(pkg.manifest, inst.params)
@@ -552,7 +591,15 @@ class TimelinePlaybackController(
 
     private fun clipKey(ref: ActiveClipRef): String {
         val versions = installedEffects.mapValues { it.value.manifest.version }
-        val fxSig = EffectChainBuilder.clipEffectSignature(ref.clip, ref.nextClipOnTrack, versions)
+        val hasLiveXform = liveClipTransforms[ref.clip.id]?.get()?.let {
+            !EffectChainBuilder.isIdentityTransform(it)
+        } ?: false
+        val fxSig = EffectChainBuilder.clipEffectSignature(
+            clip = ref.clip,
+            nextClipOnTrack = ref.nextClipOnTrack,
+            installedPackageVersions = versions,
+            hasLiveTransform = hasLiveXform,
+        )
         return "${ref.clip.id}:${ref.mediaPath}:${ref.clip.sourceInMs}:${ref.clip.sourceOutMs}:$fxSig"
     }
 
@@ -919,6 +966,7 @@ class TimelinePlaybackController(
             nextClipOnTrack = activeVideo.nextClipOnTrack,
             installedPackages = installedEffects,
             liveParamsOverride = liveEffectParams,
+            liveTransformOverride = liveClipTransforms,
         )
         runCatching {
             player.setSeekParameters(seekParameters)
@@ -953,6 +1001,7 @@ class TimelinePlaybackController(
                 nextClipOnTrack = next.nextClipOnTrack,
                 installedPackages = installedEffects,
                 liveParamsOverride = liveEffectParams,
+                liveTransformOverride = liveClipTransforms,
             )
             standby.setVideoEffects(clipEffects)
             val item = buildClippedMediaItem(

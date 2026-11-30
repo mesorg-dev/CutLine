@@ -1,9 +1,9 @@
 id = "slide-push"
 name = "Сдвиг"
 kind = "transition"
-version = "1.0.0"
+version = "1.1.0"
 category = "Движение"
-description = "Скоростной сдвиг кадра: 0=влево, 1=вправо, 2=вверх, 3=вниз."
+description = "Скоростной сдвиг кадра (0=влево, 1=вправо, 2=вверх, 3=вниз) с кривой и смазом."
 shader_glsl = "shader.glsl"
 shader_wgsl = "shader.wgsl"
 
@@ -14,3 +14,19 @@ default = 0.0
 min = 0.0
 max = 3.0
 step = 1.0
+
+[[params]]
+key = "curve"
+label = "Резкость кривой"
+default = 1.6
+min = 0.6
+max = 3.5
+step = 0.1
+
+[[params]]
+key = "blur_amount"
+label = "Смаз движения"
+default = 0.35
+min = 0.0
+max = 1.0
+step = 0.05

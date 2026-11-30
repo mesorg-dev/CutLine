@@ -13,10 +13,178 @@ import androidx.media3.effect.BaseGlShaderProgram
 import androidx.media3.effect.GlEffect
 import androidx.media3.effect.GlShaderProgram
 import com.cutline.app.logging.CutlineLogger
+import uniffi.cutline_ffi.FfiClipTransform
 import uniffi.cutline_ffi.FfiEffectManifest
 import uniffi.cutline_ffi.FfiTimelineClip
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
+
+/**
+ * Built-in Media3 [GlEffect] applying spatial transform (`offsetX`, `offsetY`, `scale`,
+ * `rotationDeg`) and `opacity` with aspect-ratio compensation and clean black/transparent borders.
+ */
+@OptIn(UnstableApi::class)
+class TransformOpacityGlEffect(
+    private val clipId: String,
+    private val transformRef: AtomicReference<FfiClipTransform>,
+) : GlEffect {
+
+    override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram {
+        return TransformOpacityShaderProgram(
+            useHdr = useHdr,
+            clipId = clipId,
+            transformRef = transformRef,
+        )
+    }
+
+    override fun isNoOp(inputWidth: Int, inputHeight: Int): Boolean = false
+}
+
+@OptIn(UnstableApi::class)
+private class TransformOpacityShaderProgram(
+    useHdr: Boolean,
+    private val clipId: String,
+    private val transformRef: AtomicReference<FfiClipTransform>,
+) : BaseGlShaderProgram(useHdr, 1) {
+
+    private var program: GlProgram? = null
+    private var passthroughProgram: GlProgram? = null
+    private var compileAttempted = false
+    private var currentWidth = 1
+    private var currentHeight = 1
+
+    override fun configure(inputWidth: Int, inputHeight: Int): Size {
+        currentWidth = inputWidth.coerceAtLeast(1)
+        currentHeight = inputHeight.coerceAtLeast(1)
+        if (!compileAttempted) {
+            compileAttempted = true
+            passthroughProgram = runCatching {
+                GlProgram(VERTEX_SHADER_ES3, PASSTHROUGH_FRAGMENT_ES3)
+            }.onFailure { err ->
+                CutlineLogger.e("TransformGlEffect", "Passthrough compile failed", err)
+            }.getOrNull()
+
+            program = runCatching {
+                GlProgram(VERTEX_SHADER_ES3, TRANSFORM_FRAGMENT_ES3)
+            }.onFailure { err ->
+                CutlineLogger.e(
+                    "TransformGlEffect",
+                    "Transform GLSL compile failed for '$clipId'; passing through",
+                    err,
+                )
+            }.getOrNull()
+        }
+        return Size(currentWidth, currentHeight)
+    }
+
+    override fun drawFrame(inputTexId: Int, presentationTimeUs: Long) {
+        val xform = transformRef.get()
+        val isIdentity = EffectChainBuilder.isIdentityTransform(xform)
+        val activeProgram = if (!isIdentity) program ?: passthroughProgram else passthroughProgram
+        if (activeProgram == null) return
+
+        try {
+            activeProgram.use()
+            activeProgram.setSamplerTexIdUniform("uTexSampler", inputTexId, 0)
+            activeProgram.setBufferAttribute(
+                "aFramePosition",
+                GlUtil.getNormalizedCoordinateBounds(),
+                GlUtil.HOMOGENEOUS_COORDINATE_VECTOR_SIZE,
+            )
+
+            if (!isIdentity && activeProgram === program) {
+                val ox = if (xform.offsetX.isFinite()) xform.offsetX.coerceIn(-2f, 2f) else 0f
+                val oy = if (xform.offsetY.isFinite()) xform.offsetY.coerceIn(-2f, 2f) else 0f
+                val sc = if (xform.scale.isFinite()) xform.scale.coerceIn(0.1f, 5f) else 1f
+                val rot = if (xform.rotationDeg.isFinite()) xform.rotationDeg.coerceIn(-360f, 360f) else 0f
+                val op = if (xform.opacity.isFinite()) xform.opacity.coerceIn(0f, 1f) else 1f
+
+                activeProgram.setFloatsUniformIfPresent("uOffset", floatArrayOf(ox, oy))
+                activeProgram.setFloatsUniformIfPresent("uScale", floatArrayOf(sc))
+                activeProgram.setFloatsUniformIfPresent("uRotationDeg", floatArrayOf(rot))
+                activeProgram.setFloatsUniformIfPresent("uOpacity", floatArrayOf(op))
+                activeProgram.setFloatsUniformIfPresent(
+                    "uResolution",
+                    floatArrayOf(currentWidth.toFloat(), currentHeight.toFloat()),
+                )
+            }
+
+            activeProgram.bindAttributesAndUniforms()
+            GLES20.glClearColor(0f, 0f, 0f, 0f)
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+            GlUtil.checkGlError()
+        } catch (e: Exception) {
+            CutlineLogger.e("TransformGlEffect", "drawFrame error for '$clipId'", e)
+            throw VideoFrameProcessingException.from(e)
+        }
+    }
+
+    override fun release() {
+        super.release()
+        runCatching { program?.delete() }
+        runCatching { passthroughProgram?.delete() }
+        program = null
+        passthroughProgram = null
+    }
+
+    private companion object {
+        const val VERTEX_SHADER_ES3 = """#version 300 es
+in vec4 aFramePosition;
+out vec2 vTexSamplingCoord;
+void main() {
+    gl_Position = aFramePosition;
+    vTexSamplingCoord = aFramePosition.xy * 0.5 + 0.5;
+}
+"""
+
+        const val PASSTHROUGH_FRAGMENT_ES3 = """#version 300 es
+precision mediump float;
+in vec2 vTexSamplingCoord;
+out vec4 outColor;
+uniform sampler2D uTexSampler;
+void main() {
+    outColor = texture(uTexSampler, clamp(vTexSamplingCoord, 0.0, 1.0));
+}
+"""
+
+        const val TRANSFORM_FRAGMENT_ES3 = """#version 300 es
+precision highp float;
+in vec2 vTexSamplingCoord;
+out vec4 outColor;
+uniform sampler2D uTexSampler;
+uniform vec2 uOffset;
+uniform float uScale;
+uniform float uRotationDeg;
+uniform float uOpacity;
+uniform vec2 uResolution;
+
+void main() {
+    float aspect = max(uResolution.x, 1.0) / max(uResolution.y, 1.0);
+    vec2 centered = (vTexSamplingCoord - 0.5) - vec2(uOffset.x, uOffset.y);
+    vec2 metric = vec2(centered.x * aspect, centered.y);
+
+    float rad = radians(uRotationDeg);
+    float c = cos(rad);
+    float s = sin(rad);
+    vec2 rotated = vec2(
+        metric.x * c - metric.y * s,
+        metric.x * s + metric.y * c
+    );
+
+    float safeScale = max(uScale, 0.05);
+    vec2 scaled = rotated / safeScale;
+    vec2 srcUv = vec2(scaled.x / aspect, scaled.y) + 0.5;
+
+    float inBounds = step(0.0, srcUv.x) * step(srcUv.x, 1.0) *
+                     step(0.0, srcUv.y) * step(srcUv.y, 1.0);
+    vec4 tex = texture(uTexSampler, clamp(srcUv, 0.0, 1.0));
+    float op = clamp(uOpacity, 0.0, 1.0);
+    outColor = vec4(tex.rgb * inBounds * op, tex.a * inBounds * op);
+}
+"""
+    }
+}
 
 /**
  * Media3 [GlEffect] executing a downloaded OpenGL ES 3.0 fragment shader (`shader.glsl`).
@@ -194,12 +362,21 @@ object EffectChainBuilder {
 
     const val ADJACENT_CUT_TOLERANCE_MS: Long = 60L
 
+    fun isIdentityTransform(transform: FfiClipTransform): Boolean {
+        return abs(transform.offsetX) < 1e-4f &&
+            abs(transform.offsetY) < 1e-4f &&
+            abs(transform.scale - 1f) < 1e-4f &&
+            abs(transform.rotationDeg) < 1e-4f &&
+            abs(transform.opacity - 1f) < 1e-4f
+    }
+
     @OptIn(UnstableApi::class)
     fun buildClipEffects(
         clip: FfiTimelineClip,
         nextClipOnTrack: FfiTimelineClip?,
         installedPackages: Map<String, InstalledEffectPackage>,
         liveParamsOverride: Map<String, AtomicReference<FloatArray>> = emptyMap(),
+        liveTransformOverride: Map<String, AtomicReference<FfiClipTransform>> = emptyMap(),
         segmentSourceOffsetMs: Long = 0L,
         segmentSourceDurationMs: Long? = null,
     ): List<Effect> {
@@ -209,6 +386,18 @@ object EffectChainBuilder {
         val fullClipSourceSpanMs = (clip.sourceOutMs.toLong() - clip.sourceInMs.toLong()).coerceAtLeast(1L)
         val segSpanMs = (segmentSourceDurationMs ?: fullClipSourceSpanMs).coerceAtLeast(1L)
         val clipDurationSec = segSpanMs / 1000f
+
+        // 0. Built-in spatial transform & opacity first in the video chain when non-identity
+        val liveXformRef = liveTransformOverride[clip.id]
+        val activeTransform = liveXformRef?.get() ?: clip.transform
+        if (!isIdentityTransform(activeTransform)) {
+            effects.add(
+                TransformOpacityGlEffect(
+                    clipId = clip.id,
+                    transformRef = liveXformRef ?: AtomicReference(clip.transform),
+                ),
+            )
+        }
 
         // 1. Incoming transition on the start of this clip
         clip.transitionIn?.let { tr ->
@@ -303,7 +492,9 @@ object EffectChainBuilder {
         clip: FfiTimelineClip,
         nextClipOnTrack: FfiTimelineClip?,
         installedPackageVersions: Map<String, String>,
+        hasLiveTransform: Boolean = false,
     ): String {
+        val hasTransform = hasLiveTransform || !isIdentityTransform(clip.transform)
         val fxSig = clip.effects.joinToString(",") { inst ->
             val ver = installedPackageVersions[inst.effectId] ?: "missing"
             "${inst.id}:${inst.effectId}:${inst.enabled}:$ver"
@@ -326,6 +517,6 @@ object EffectChainBuilder {
                 null
             }
         } ?: "none"
-        return "$fxSig|$trInSig|$outSig"
+        return "$hasTransform|$fxSig|$trInSig|$outSig"
     }
 }

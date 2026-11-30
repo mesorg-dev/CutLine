@@ -13,14 +13,20 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateRotation
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -69,6 +75,7 @@ import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.Storefront
 import androidx.compose.material.icons.outlined.Terminal
+import androidx.compose.material.icons.outlined.Transform
 import androidx.compose.material.icons.outlined.Videocam
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
@@ -102,13 +109,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -132,6 +142,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.cutline_ffi.FfiBeatFocus
+import uniffi.cutline_ffi.FfiClipTransform
 import uniffi.cutline_ffi.FfiEffectKind
 import uniffi.cutline_ffi.FfiException
 import uniffi.cutline_ffi.FfiMediaKind
@@ -202,7 +213,16 @@ fun EditorScreen(
     var effectsStoreInitialTab by remember { mutableStateOf(FfiEffectKind.EFFECT) }
     var showClipEffectsSheet by remember { mutableStateOf(false) }
     var showClipTransitionSheet by remember { mutableStateOf(false) }
+    var transitionTargetClipId by remember { mutableStateOf<String?>(null) }
+    var transitionOpenedFromSeam by remember { mutableStateOf(false) }
+    var returnToTransitionAfterStore by remember { mutableStateOf(false) }
+    var showTransformSheet by remember { mutableStateOf(false) }
+    var liveTransformOverride by remember { mutableStateOf<Pair<String, FfiClipTransform>?>(null) }
+    var isDraggingPreviewTransform by remember { mutableStateOf(false) }
+    var previewSnapGuideX by remember { mutableStateOf(false) }
+    var previewSnapGuideY by remember { mutableStateOf(false) }
     var isSessionDisposed by remember(session) { mutableStateOf(false) }
+    val haptic = LocalHapticFeedback.current
 
     fun autosaveAsync() {
         if (isSessionDisposed) return
@@ -446,6 +466,26 @@ fun EditorScreen(
         (prerenderState as PrerenderState.Ready).revision == snapshot.timelineRevision &&
         snapshot.workArea != null
 
+    val isPlayheadInsideSelectedVideoClip = remember(selectedClip, selectedClipIsVideo, playheadMs) {
+        val clip = selectedClip ?: return@remember false
+        if (!selectedClipIsVideo) return@remember false
+        val start = clip.timelineStartMs.toLong()
+        val end = start + clip.timelineDurationMs.toLong()
+        playheadMs in start until end
+    }
+
+    LaunchedEffect(selectedClipId, selectedClipIsVideo) {
+        if (selectedClipId == null || !selectedClipIsVideo) {
+            showTransformSheet = false
+            liveTransformOverride = null
+        }
+    }
+
+    BackHandler(enabled = showTransformSheet) {
+        showTransformSheet = false
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
@@ -648,12 +688,19 @@ fun EditorScreen(
                     showEffectsStoreSheet = true
                 },
                 onOpenClipEffects = {
+                    showTransformSheet = false
                     installedEffects = effectsRepository.listInstalledPackages()
                     showClipEffectsSheet = true
                 },
                 onOpenClipTransition = {
+                    showTransformSheet = false
+                    transitionTargetClipId = selectedClip?.id
+                    transitionOpenedFromSeam = false
                     installedEffects = effectsRepository.listInstalledPackages()
                     showClipTransitionSheet = true
+                },
+                onOpenTransform = {
+                    showTransformSheet = !showTransformSheet
                 },
                 onSplitClip = {
                     val clip = selectedClip ?: return@EditorBottomToolbar
@@ -704,6 +751,16 @@ fun EditorScreen(
                 val aspectRatio = (snapshot.meta.width.toFloat() / snapshot.meta.height.toFloat().coerceAtLeast(1f))
                     .coerceIn(0.25f, 4.0f)
 
+                val gestureClip = selectedClip?.takeIf { selectedClipIsVideo }
+                val canDragInPreview = gestureClip != null &&
+                    (isPlayheadInsideSelectedVideoClip || showTransformSheet)
+                val currentGestureClip by rememberUpdatedState(gestureClip)
+                val currentGestureTransform by rememberUpdatedState(
+                    gestureClip?.let { clip ->
+                        liveTransformOverride?.takeIf { it.first == clip.id }?.second ?: clip.transform
+                    },
+                )
+
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
@@ -711,7 +768,93 @@ fun EditorScreen(
                         .aspectRatio(aspectRatio, matchHeightConstraintsFirst = true)
                         .clip(RoundedCornerShape(CutlineRadius.Pill))
                         .background(Color.Black, RoundedCornerShape(CutlineRadius.Pill))
-                        .border(1.dp, CutlinePalette.BorderSubtle, RoundedCornerShape(CutlineRadius.Pill)),
+                        .border(1.dp, CutlinePalette.BorderSubtle, RoundedCornerShape(CutlineRadius.Pill))
+                        .pointerInput(gestureClip?.id, canDragInPreview) {
+                            if (!canDragInPreview) return@pointerInput
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false)
+                                val targetClip = currentGestureClip ?: return@awaitEachGesture
+                                val initialTransform = currentGestureTransform ?: targetClip.transform
+                                var gestureStarted = false
+                                var rawX = initialTransform.offsetX
+                                var rawY = initialTransform.offsetY
+                                var scaleVal = initialTransform.scale
+                                var rotVal = initialTransform.rotationDeg
+                                val opacityVal = initialTransform.opacity
+                                var wasSnappedX = false
+                                var wasSnappedY = false
+
+                                do {
+                                    val event = awaitPointerEvent()
+                                    val pan = event.calculatePan()
+                                    val zoom = event.calculateZoom()
+                                    val rot = event.calculateRotation()
+                                    val moved = abs(pan.x) > 0.5f ||
+                                        abs(pan.y) > 0.5f ||
+                                        abs(zoom - 1f) > 0.002f ||
+                                        abs(rot) > 0.1f
+
+                                    if (moved || gestureStarted) {
+                                        if (!gestureStarted) {
+                                            gestureStarted = true
+                                            isDraggingPreviewTransform = true
+                                            playbackController.pause()
+                                            runCatching { session.beginGesture() }
+                                                .onFailure {
+                                                    CutlineLogger.logFfiError("EditorScreen", "beginTransformGesture", it)
+                                                }
+                                        }
+                                        val w = size.width.toFloat().coerceAtLeast(1f)
+                                        val h = size.height.toFloat().coerceAtLeast(1f)
+                                        rawX = (rawX + pan.x / w).coerceIn(-2f, 2f)
+                                        rawY = (rawY - pan.y / h).coerceIn(-2f, 2f)
+                                        if (zoom.isFinite() && zoom > 0f) {
+                                            scaleVal = (scaleVal * zoom).coerceIn(0.1f, 5f)
+                                        }
+                                        if (rot.isFinite()) {
+                                            rotVal = (rotVal + rot).coerceIn(-360f, 360f)
+                                        }
+
+                                        val snapThresh = 0.03f
+                                        val snappedX = if (abs(rawX) < snapThresh) 0f else rawX
+                                        val snappedY = if (abs(rawY) < snapThresh) 0f else rawY
+                                        val nowSnapX = abs(rawX) < snapThresh
+                                        val nowSnapY = abs(rawY) < snapThresh
+                                        if ((nowSnapX && !wasSnappedX) || (nowSnapY && !wasSnappedY)) {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        }
+                                        wasSnappedX = nowSnapX
+                                        wasSnappedY = nowSnapY
+                                        previewSnapGuideX = nowSnapX
+                                        previewSnapGuideY = nowSnapY
+
+                                        val updated = FfiClipTransform(
+                                            offsetX = snappedX,
+                                            offsetY = snappedY,
+                                            scale = scaleVal,
+                                            rotationDeg = rotVal,
+                                            opacity = opacityVal,
+                                        )
+                                        liveTransformOverride = targetClip.id to updated
+                                        playbackController.updateLiveClipTransform(targetClip.id, updated)
+                                        runCatching {
+                                            session.setClipTransform(targetClip.id, updated, false)
+                                        }.onFailure {
+                                            CutlineLogger.logFfiError("EditorScreen", "setClipTransform", it)
+                                        }
+                                        event.changes.forEach { it.consume() }
+                                    }
+                                } while (event.changes.any { it.pressed })
+
+                                if (gestureStarted) {
+                                    isDraggingPreviewTransform = false
+                                    previewSnapGuideX = false
+                                    previewSnapGuideY = false
+                                    liveTransformOverride = null
+                                    refreshSnapshot(saveAfter = true)
+                                }
+                            }
+                        },
                 ) {
                     AndroidView(
                         factory = { ctx ->
@@ -774,6 +917,29 @@ fun EditorScreen(
                                 .fillMaxSize()
                                 .background(Color.Black),
                         )
+                    }
+
+                    if (isDraggingPreviewTransform && (previewSnapGuideX || previewSnapGuideY)) {
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            val guideColor = Color(0xBBFFFFFF)
+                            val strokeW = 1.dp.toPx()
+                            if (previewSnapGuideX) {
+                                drawLine(
+                                    color = guideColor,
+                                    start = Offset(size.width / 2f, 0f),
+                                    end = Offset(size.width / 2f, size.height),
+                                    strokeWidth = strokeW,
+                                )
+                            }
+                            if (previewSnapGuideY) {
+                                drawLine(
+                                    color = guideColor,
+                                    start = Offset(0f, size.height / 2f),
+                                    end = Offset(size.width, size.height / 2f),
+                                    strokeWidth = strokeW,
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -919,7 +1085,9 @@ fun EditorScreen(
                     }.onFailure { CutlineLogger.logFfiError("EditorScreen", "cancelGesture", it) }
                 },
                 onOpenClipTransition = { clipId ->
-                    selectedClipId = clipId
+                    showTransformSheet = false
+                    transitionTargetClipId = clipId
+                    transitionOpenedFromSeam = true
                     installedEffects = effectsRepository.listInstalledPackages()
                     showClipTransitionSheet = true
                 },
@@ -928,6 +1096,56 @@ fun EditorScreen(
                     .weight(0.64f),
             )
         }
+    }
+
+    AnimatedVisibility(
+        visible = showTransformSheet && selectedClip != null && selectedClipIsVideo,
+        enter = slideInVertically { it } + fadeIn(),
+        exit = slideOutVertically { it } + fadeOut(),
+        modifier = Modifier
+            .align(Alignment.BottomCenter)
+            .heightIn(max = 330.dp),
+    ) {
+        val activeTransformClip = selectedClip
+        if (activeTransformClip != null) {
+            val activeTransform = liveTransformOverride
+                ?.takeIf { it.first == activeTransformClip.id }
+                ?.second
+                ?: activeTransformClip.transform
+
+            TransformSheet(
+                transform = activeTransform,
+                isPlayheadInsideClip = isPlayheadInsideSelectedVideoClip,
+                onBeginDrag = {
+                    playbackController.pause()
+                    runCatching { session.beginGesture() }
+                        .onFailure { CutlineLogger.logFfiError("EditorScreen", "beginTransformSlider", it) }
+                },
+                onTransformChange = { nextTransform ->
+                    liveTransformOverride = activeTransformClip.id to nextTransform
+                    playbackController.updateLiveClipTransform(activeTransformClip.id, nextTransform)
+                    runCatching {
+                        session.setClipTransform(activeTransformClip.id, nextTransform, false)
+                    }.onFailure { showError(it) }
+                },
+                onFinishDrag = {
+                    liveTransformOverride = null
+                    refreshSnapshot(saveAfter = true)
+                },
+                onResetAll = {
+                    playbackController.pause()
+                    val identity = FfiClipTransform(0f, 0f, 1f, 0f, 1f)
+                    liveTransformOverride = null
+                    playbackController.updateLiveClipTransform(activeTransformClip.id, identity)
+                    runCatching {
+                        session.resetClipTransform(activeTransformClip.id)
+                        refreshSnapshot(saveAfter = true)
+                    }.onFailure { showError(it) }
+                },
+                onDismiss = { showTransformSheet = false },
+            )
+        }
+    }
     }
 
     if (showBeatSheet) {
@@ -1146,24 +1364,41 @@ fun EditorScreen(
         )
     }
 
-    if (showClipTransitionSheet && selectedClip != null && selectedClipIsVideo) {
+    val transitionClip = remember(snapshot, transitionTargetClipId, selectedClip) {
+        val targetId = transitionTargetClipId ?: selectedClip?.id
+        if (targetId == null) {
+            null
+        } else {
+            snapshot.tracks.firstNotNullOfOrNull { track ->
+                if (track.kind == FfiTrackKind.VIDEO) {
+                    track.clips.firstOrNull { it.id == targetId }
+                } else {
+                    null
+                }
+            }
+        }
+    }
+
+    if (showClipTransitionSheet && transitionClip != null) {
         ClipTransitionSheet(
-            clip = selectedClip,
+            clip = transitionClip,
+            title = if (transitionOpenedFromSeam) "Переход между клипами" else "Входной переход",
             installedPackages = installedEffects,
             onApplyTransition = { transitionId, durationMs, params ->
                 runCatching {
-                    session.setClipTransitionIn(selectedClip.id, transitionId, durationMs, params)
+                    session.setClipTransitionIn(transitionClip.id, transitionId, durationMs, params)
                     refreshSnapshot(saveAfter = true)
                 }.onFailure { showError(it) }
             },
             onClearTransition = {
                 runCatching {
-                    session.clearClipTransitionIn(selectedClip.id)
+                    session.clearClipTransitionIn(transitionClip.id)
                     refreshSnapshot(saveAfter = true)
                 }.onFailure { showError(it) }
             },
             onOpenStore = {
                 showClipTransitionSheet = false
+                returnToTransitionAfterStore = true
                 effectsStoreInitialTab = FfiEffectKind.TRANSITION
                 showEffectsStoreSheet = true
             },
@@ -1179,7 +1414,14 @@ fun EditorScreen(
                 installedEffects = effectsRepository.listInstalledPackages()
                 playbackController.reloadInstalledEffects()
             },
-            onDismiss = { showEffectsStoreSheet = false },
+            onDismiss = {
+                showEffectsStoreSheet = false
+                if (returnToTransitionAfterStore) {
+                    returnToTransitionAfterStore = false
+                    installedEffects = effectsRepository.listInstalledPackages()
+                    showClipTransitionSheet = true
+                }
+            },
         )
     }
 }
@@ -1529,6 +1771,7 @@ private fun EditorBottomToolbar(
     onOpenStore: () -> Unit,
     onOpenClipEffects: () -> Unit,
     onOpenClipTransition: () -> Unit,
+    onOpenTransform: () -> Unit,
     onSplitClip: () -> Unit,
     onOpenSpeed: () -> Unit,
     onDuplicateClip: () -> Unit,
@@ -1620,6 +1863,12 @@ private fun EditorBottomToolbar(
                                 label = "Переход",
                                 onClick = onOpenClipTransition,
                                 modifier = Modifier.widthIn(min = 60.dp).padding(horizontal = 4.dp),
+                            )
+                            ToolbarActionItem(
+                                icon = Icons.Outlined.Transform,
+                                label = "Трансформ",
+                                onClick = onOpenTransform,
+                                modifier = Modifier.widthIn(min = 64.dp).padding(horizontal = 4.dp),
                             )
                         }
                         ToolbarActionItem(

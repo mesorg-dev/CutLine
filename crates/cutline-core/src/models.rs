@@ -15,6 +15,14 @@ pub const MIN_EDIT_CLIP_SPEED: f32 = 0.25;
 pub const MAX_EDIT_CLIP_SPEED: f32 = 4.0;
 pub const DEFAULT_BEAT_SENSITIVITY: f32 = 0.55;
 pub const DEFAULT_BEAT_MIN_INTERVAL_MS: u64 = 180;
+pub const MIN_TRANSFORM_OFFSET: f32 = -2.0;
+pub const MAX_TRANSFORM_OFFSET: f32 = 2.0;
+pub const MIN_TRANSFORM_SCALE: f32 = 0.1;
+pub const MAX_TRANSFORM_SCALE: f32 = 5.0;
+pub const MIN_TRANSFORM_ROTATION_DEG: f32 = -360.0;
+pub const MAX_TRANSFORM_ROTATION_DEG: f32 = 360.0;
+pub const MIN_TRANSFORM_OPACITY: f32 = 0.0;
+pub const MAX_TRANSFORM_OPACITY: f32 = 1.0;
 
 /// Video frame dimensions in pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -283,6 +291,76 @@ pub struct TransitionRef {
     pub params: BTreeMap<String, f32>,
 }
 
+/// Spatial transform and opacity attached to a timeline clip.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ClipTransform {
+    #[serde(default)]
+    pub offset_x: f32,
+    #[serde(default)]
+    pub offset_y: f32,
+    #[serde(default = "default_transform_scale")]
+    pub scale: f32,
+    #[serde(default)]
+    pub rotation_deg: f32,
+    #[serde(default = "default_transform_opacity")]
+    pub opacity: f32,
+}
+
+const fn default_transform_scale() -> f32 {
+    1.0
+}
+
+const fn default_transform_opacity() -> f32 {
+    1.0
+}
+
+impl Default for ClipTransform {
+    fn default() -> Self {
+        Self {
+            offset_x: 0.0,
+            offset_y: 0.0,
+            scale: 1.0,
+            rotation_deg: 0.0,
+            opacity: 1.0,
+        }
+    }
+}
+
+impl ClipTransform {
+    /// Returns true if all fields match the identity transform within floating-point tolerance.
+    pub fn is_identity(&self) -> bool {
+        const EPS: f32 = 1e-4;
+        self.offset_x.abs() < EPS
+            && self.offset_y.abs() < EPS
+            && (self.scale - 1.0).abs() < EPS
+            && self.rotation_deg.abs() < EPS
+            && (self.opacity - 1.0).abs() < EPS
+    }
+
+    /// Clamps finite fields to supported editor bounds; returns `None` if any field is non-finite.
+    pub fn try_clamp(self) -> Option<Self> {
+        if !self.offset_x.is_finite()
+            || !self.offset_y.is_finite()
+            || !self.scale.is_finite()
+            || !self.rotation_deg.is_finite()
+            || !self.opacity.is_finite()
+        {
+            return None;
+        }
+        Some(Self {
+            offset_x: self.offset_x.clamp(MIN_TRANSFORM_OFFSET, MAX_TRANSFORM_OFFSET),
+            offset_y: self.offset_y.clamp(MIN_TRANSFORM_OFFSET, MAX_TRANSFORM_OFFSET),
+            scale: self.scale.clamp(MIN_TRANSFORM_SCALE, MAX_TRANSFORM_SCALE),
+            rotation_deg: self
+                .rotation_deg
+                .clamp(MIN_TRANSFORM_ROTATION_DEG, MAX_TRANSFORM_ROTATION_DEG),
+            opacity: self
+                .opacity
+                .clamp(MIN_TRANSFORM_OPACITY, MAX_TRANSFORM_OPACITY),
+        })
+    }
+}
+
 /// Placed clip on a timeline track.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TimelineClip {
@@ -297,6 +375,8 @@ pub struct TimelineClip {
     pub transition_in: Option<TransitionRef>,
     #[serde(default)]
     pub effects: Vec<EffectInstance>,
+    #[serde(default)]
+    pub transform: ClipTransform,
 }
 
 const fn default_clip_speed() -> f32 {
