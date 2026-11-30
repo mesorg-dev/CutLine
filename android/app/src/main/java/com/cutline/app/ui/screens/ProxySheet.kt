@@ -1,17 +1,21 @@
 package com.cutline.app.ui.screens
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -29,6 +33,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.cutline.app.media.ProxyJobStatus
+import com.cutline.app.ui.theme.CutlineRadius
 import uniffi.cutline_ffi.FfiMediaAsset
 import uniffi.cutline_ffi.FfiProxyConfig
 import uniffi.cutline_ffi.FfiProxyQuality
@@ -55,16 +60,19 @@ fun ProxySheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = CutlineRadius.SheetTopShape,
+        containerColor = MaterialTheme.colorScheme.surface,
         contentColor = MaterialTheme.colorScheme.onSurface,
     ) {
         Column(
             verticalArrangement = Arrangement.spacedBy(14.dp),
             modifier = Modifier
                 .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
-                .padding(bottom = 24.dp)
-                .navigationBarsPadding(),
+                .padding(bottom = 24.dp),
         ) {
             Text(
                 text = "Прокси-клипы",
@@ -72,7 +80,7 @@ fun ProxySheet(
             )
 
             Surface(
-                shape = RoundedCornerShape(12.dp),
+                shape = RoundedCornerShape(CutlineRadius.Card),
                 color = MaterialTheme.colorScheme.surfaceContainer,
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 modifier = Modifier.fillMaxWidth(),
@@ -133,14 +141,25 @@ fun ProxySheet(
                             FfiProxyResolution.P540 to "540p",
                             FfiProxyResolution.P720 to "720p",
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                        ) {
                             resOptions.forEach { (res, label) ->
                                 FilterChip(
                                     selected = proxyConfig.resolutionPreset == res,
                                     onClick = {
                                         onUpdateProxyConfig(proxyConfig.copy(resolutionPreset = res))
                                     },
-                                    label = { Text(label) },
+                                    label = {
+                                        Text(
+                                            text = label,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                    },
                                 )
                             }
                         }
@@ -157,14 +176,25 @@ fun ProxySheet(
                             FfiProxyQuality.MEDIUM to "Medium",
                             FfiProxyQuality.HIGH to "High",
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                        ) {
                             qualOptions.forEach { (qual, label) ->
                                 FilterChip(
                                     selected = proxyConfig.quality == qual,
                                     onClick = {
                                         onUpdateProxyConfig(proxyConfig.copy(quality = qual))
                                     },
-                                    label = { Text(label) },
+                                    label = {
+                                        Text(
+                                            text = label,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                    },
                                 )
                             }
                         }
@@ -232,7 +262,11 @@ fun ProxySheet(
                                     enabled = !isBusy,
                                     contentPadding = PaddingValues(horizontal = 8.dp),
                                 ) {
-                                    Text(if (hasReadyFile) "Пересобрать" else "Создать")
+                                    Text(
+                                        text = if (hasReadyFile) "Пересобрать" else "Создать",
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
                                 }
                             }
                         }
@@ -250,12 +284,21 @@ fun ProxySheet(
                     text = String.format(Locale.US, "Кэш прокси: %.1f МБ", sizeMb),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
                 OutlinedButton(
                     onClick = onClearProxyCache,
                     enabled = cacheSizeBytes > 0L,
+                    shape = RoundedCornerShape(CutlineRadius.Pill),
                 ) {
-                    Text("Очистить кэш прокси")
+                    Text(
+                        text = "Очистить кэш",
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
             }
         }

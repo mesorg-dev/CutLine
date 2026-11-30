@@ -1,14 +1,14 @@
 package com.cutline.app.ui.screens
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -39,14 +39,17 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.cutline.app.effects.InstalledEffectPackage
+import com.cutline.app.ui.theme.CutlineRadius
 import uniffi.cutline_ffi.FfiEffectKind
 import uniffi.cutline_ffi.FfiTimelineClip
 import java.util.Locale
 import kotlin.math.roundToLong
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ClipTransitionSheet(
     clip: FfiTimelineClip,
@@ -93,17 +96,19 @@ fun ClipTransitionSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = CutlineRadius.SheetTopShape,
+        containerColor = MaterialTheme.colorScheme.surface,
         contentColor = MaterialTheme.colorScheme.onSurface,
     ) {
         Column(
             verticalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier
                 .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp)
-                .padding(bottom = 20.dp)
-                .navigationBarsPadding(),
+                .padding(bottom = 24.dp),
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -113,6 +118,10 @@ fun ClipTransitionSheet(
                 Text(
                     text = "Входной переход",
                     style = MaterialTheme.typography.titleLarge,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
                 TextButton(
                     onClick = onOpenStore,
@@ -120,13 +129,19 @@ fun ClipTransitionSheet(
                 ) {
                     Icon(Icons.Outlined.Storefront, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("Магазин")
+                    Text(
+                        text = "Магазин",
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
             }
 
-            FlowRow(
+            Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
             ) {
                 FilterChip(
                     selected = selectedTransitionId == null,
@@ -134,7 +149,13 @@ fun ClipTransitionSheet(
                         selectedTransitionId = null
                         onClearTransition()
                     },
-                    label = { Text("Нет перехода") },
+                    label = {
+                        Text(
+                            text = "Нет перехода",
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    },
                 )
                 availableTransitions.forEach { pkg ->
                     FilterChip(
@@ -151,14 +172,21 @@ fun ClipTransitionSheet(
                                 paramValues.toMap(),
                             )
                         },
-                        label = { Text(pkg.manifest.name) },
+                        label = {
+                            Text(
+                                text = pkg.manifest.name,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
                     )
                 }
             }
 
             if (availableTransitions.isEmpty()) {
                 Surface(
-                    shape = RoundedCornerShape(10.dp),
+                    shape = RoundedCornerShape(CutlineRadius.Card),
                     color = MaterialTheme.colorScheme.surfaceContainer,
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                     modifier = Modifier.fillMaxWidth(),
@@ -173,7 +201,11 @@ fun ClipTransitionSheet(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         TextButton(onClick = onOpenStore) {
-                            Text("Открыть магазин переходов →")
+                            Text(
+                                text = "Открыть магазин переходов →",
+                                maxLines = 1,
+                                softWrap = false,
+                            )
                         }
                     }
                 }
@@ -186,16 +218,23 @@ fun ClipTransitionSheet(
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Row(
                         horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text(
                             text = "Длительность перехода",
                             style = MaterialTheme.typography.bodyMedium,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
                         )
                         Text(
                             text = String.format(Locale.US, "%.2f с", durationSec),
-                            style = MaterialTheme.typography.labelMedium,
+                            style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
                             color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            softWrap = false,
                         )
                     }
                     Slider(
@@ -257,10 +296,14 @@ fun ClipTransitionSheet(
                         }
                         onDismiss()
                     },
-                    shape = RoundedCornerShape(10.dp),
+                    shape = RoundedCornerShape(CutlineRadius.Pill),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text("Готово")
+                    Text(
+                        text = "Готово",
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
             }
         }

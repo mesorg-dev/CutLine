@@ -49,6 +49,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -77,6 +78,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.cutline.app.media.ThumbnailCache
+import com.cutline.app.ui.theme.CutlinePalette
+import com.cutline.app.ui.theme.CutlineRadius
 import com.cutline.app.ui.timeline.TimelineMath
 import kotlinx.coroutines.withTimeoutOrNull
 import uniffi.cutline_ffi.FfiBeatMarker
@@ -887,7 +890,7 @@ private fun TrackHeaderCell(
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        shape = RoundedCornerShape(topEnd = 8.dp, bottomEnd = 8.dp),
+        shape = RoundedCornerShape(topEnd = CutlineRadius.Clip, bottomEnd = CutlineRadius.Clip),
         modifier = modifier.padding(end = 4.dp),
     ) {
         Column(
@@ -903,6 +906,9 @@ private fun TrackHeaderCell(
                 } else {
                     MaterialTheme.colorScheme.onSurface
                 },
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
             )
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -1012,12 +1018,18 @@ private fun TimelineClipBody(
     }
 
     val containerBg = if (trackKind == FfiTrackKind.VIDEO) {
-        Color(0xFF1D2229)
+        CutlinePalette.SurfaceCard
     } else {
-        Color(0xFF192229)
+        Color(0xFF161D24)
     }
-    val unselectedBorder = MaterialTheme.colorScheme.outline
-    val selectedColor = if (isDragging) MaterialTheme.colorScheme.primary else Color(0xFFECEFF4)
+    val unselectedBorder = MaterialTheme.colorScheme.outlineVariant
+    val selectedColor = if (isDragging) MaterialTheme.colorScheme.primary else CutlinePalette.AccentPrimary
+    val clipShape = RoundedCornerShape(
+        topStart = if (rawLeftPx >= 0f) CutlineRadius.Clip else 0.dp,
+        bottomStart = if (rawLeftPx >= 0f) CutlineRadius.Clip else 0.dp,
+        topEnd = if (rawRightPx <= viewportWidthPx) CutlineRadius.Clip else 0.dp,
+        bottomEnd = if (rawRightPx <= viewportWidthPx) CutlineRadius.Clip else 0.dp,
+    )
 
     Box(
         modifier = modifier
@@ -1030,6 +1042,7 @@ private fun TimelineClipBody(
                     alpha = 0.92f
                 }
             }
+            .clip(clipShape)
             .background(containerBg)
             .clipToBounds(),
     ) {
@@ -1114,40 +1127,74 @@ private fun TimelineClipBody(
             }
         }
 
-        // Compact label + speed badge
-        if (visWidthPx > 32f) {
-            val labelShift = if (isSelected && rawLeftPx >= 0f) TRIM_HANDLE_VISIBLE_WIDTH + 2.dp else 4.dp
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                verticalAlignment = Alignment.CenterVertically,
+        // Compact shortened label top-left so thumbnails/waveforms remain visible
+        if (visWidthPx > 36f) {
+            val leftShift = if (isSelected && rawLeftPx >= 0f) TRIM_HANDLE_VISIBLE_WIDTH + 4.dp else 4.dp
+            val rightShift = if (isSelected && rawRightPx <= viewportWidthPx) TRIM_HANDLE_VISIBLE_WIDTH + 4.dp else 4.dp
+            val fallbackLabel = if (trackKind == FfiTrackKind.VIDEO) "Видео" else "Аудио"
+            val shortLabel = remember(asset?.displayName, fallbackLabel) {
+                TimelineMath.formatClipDisplayName(asset?.displayName, fallback = fallbackLabel)
+            }
+
+            Box(
                 modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(start = labelShift, bottom = 4.dp, end = 4.dp)
-                    .background(Color(0xB3101215), RoundedCornerShape(4.dp))
+                    .align(Alignment.TopStart)
+                    .padding(start = leftShift, top = 4.dp, end = rightShift)
+                    .background(CutlinePalette.ClipChipOverlay, RoundedCornerShape(5.dp))
                     .padding(horizontal = 5.dp, vertical = 2.dp),
             ) {
                 Text(
-                    text = asset?.displayName ?: "Clip",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = Color(0xFFECEDF0),
+                    text = shortLabel,
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, lineHeight = 12.sp),
+                    color = CutlinePalette.TextPrimary,
                     maxLines = 1,
+                    softWrap = false,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (abs(clip.speed - 1.0f) > 0.02f) {
-                    Text(
-                        text = String.format(Locale.US, "%.2gx", clip.speed),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                }
-                if (clip.effects.isNotEmpty()) {
-                    val enabledFx = clip.effects.count { it.enabled }
-                    val fxLabel = if (clip.effects.size == 1) "FX" else "FX $enabledFx"
-                    Text(
-                        text = fxLabel,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (enabledFx > 0) Color(0xFF7EC898) else MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+            }
+
+            val hasSpeedBadge = abs(clip.speed - 1.0f) > 0.02f
+            val hasFxBadge = clip.effects.isNotEmpty()
+            if (visWidthPx > 72f && (hasSpeedBadge || hasFxBadge)) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 4.dp, end = rightShift),
+                ) {
+                    if (hasSpeedBadge) {
+                        Box(
+                            modifier = Modifier
+                                .background(CutlinePalette.ClipChipOverlay, RoundedCornerShape(5.dp))
+                                .padding(horizontal = 5.dp, vertical = 2.dp),
+                        ) {
+                            Text(
+                                text = String.format(Locale.US, "%.2gx", clip.speed),
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, lineHeight = 12.sp),
+                                color = CutlinePalette.AccentPrimary,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                    if (hasFxBadge) {
+                        val enabledFx = clip.effects.count { it.enabled }
+                        val fxLabel = if (clip.effects.size > 1) "FX · $enabledFx" else "FX"
+                        Box(
+                            modifier = Modifier
+                                .background(CutlinePalette.ClipChipOverlay, RoundedCornerShape(5.dp))
+                                .padding(horizontal = 5.dp, vertical = 2.dp),
+                        ) {
+                            Text(
+                                text = fxLabel,
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, lineHeight = 12.sp),
+                                color = if (enabledFx > 0) Color(0xFF7EC898) else CutlinePalette.TextSecondary,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
                 }
             }
         }

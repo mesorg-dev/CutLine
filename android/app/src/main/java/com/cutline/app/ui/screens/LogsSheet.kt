@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -49,10 +50,12 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import com.cutline.app.logging.CutlineLogger
+import com.cutline.app.ui.theme.CutlineRadius
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -84,16 +87,19 @@ fun LogsSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = CutlineRadius.SheetTopShape,
+        containerColor = MaterialTheme.colorScheme.surface,
         contentColor = MaterialTheme.colorScheme.onSurface,
     ) {
         Column(
             verticalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier
                 .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp)
-                .padding(bottom = 20.dp)
-                .navigationBarsPadding(),
+                .padding(bottom = 24.dp),
         ) {
             Text(
                 text = "Диагностика и логи",
@@ -111,18 +117,23 @@ fun LogsSheet(
                         },
                         shape = SegmentedButtonDefaults.itemShape(idx, tabs.size),
                     ) {
-                        Text(label)
+                        Text(
+                            text = label,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
             }
 
             Surface(
-                shape = RoundedCornerShape(10.dp),
+                shape = RoundedCornerShape(CutlineRadius.Card),
                 color = MaterialTheme.colorScheme.surfaceContainerLowest,
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(340.dp),
+                    .height(300.dp),
             ) {
                 Box(
                     modifier = Modifier
@@ -166,11 +177,12 @@ fun LogsSheet(
                                 statusMessage = "Ошибка сохранения: ${err.message}"
                             }
                     },
+                    shape = RoundedCornerShape(CutlineRadius.Pill),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                     modifier = Modifier.weight(1f),
                 ) {
                     Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Text(" В Загрузки", style = MaterialTheme.typography.labelMedium)
+                    Text(" В Загрузки", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
                 }
 
                 FilledTonalButton(
@@ -183,11 +195,12 @@ fun LogsSheet(
                             statusMessage = "Не удалось скопировать"
                         }
                     },
+                    shape = RoundedCornerShape(CutlineRadius.Pill),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                     modifier = Modifier.weight(1f),
                 ) {
                     Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Text(" Копировать", style = MaterialTheme.typography.labelMedium)
+                    Text(" Копировать", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
                 }
             }
 
@@ -223,11 +236,18 @@ fun LogsSheet(
                             statusMessage = "Не удалось открыть меню отправки"
                         }
                     },
+                    shape = RoundedCornerShape(CutlineRadius.Pill),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                     modifier = Modifier.weight(1f),
                 ) {
                     Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Text(" Поделиться (.txt)", style = MaterialTheme.typography.labelMedium)
+                    Text(
+                        text = " Поделиться (.txt)",
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
 
                 OutlinedButton(
@@ -237,10 +257,11 @@ fun LogsSheet(
                         sessionText = ""
                         statusMessage = "Логи очищены"
                     },
+                    shape = RoundedCornerShape(CutlineRadius.Pill),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                 ) {
                     Icon(Icons.Outlined.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Text(" Очистить", style = MaterialTheme.typography.labelMedium)
+                    Text(" Очистить", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
                 }
             }
         }

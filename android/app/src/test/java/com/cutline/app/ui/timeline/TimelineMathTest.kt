@@ -114,4 +114,28 @@ class TimelineMathTest {
         assertEquals(0, tiny.startTile)
         assertEquals(0, tiny.endTile)
     }
+
+    @Test
+    fun formatClipDisplayNameAbbreviatesHashesAndTruncatesLongNames() {
+        assertEquals(
+            "9851…634",
+            TimelineMath.formatClipDisplayName("9851255cf541a10fd05ccbb634.mp4"),
+        )
+        assertEquals(
+            "Intro",
+            TimelineMath.formatClipDisplayName("/storage/emulated/0/Movies/Intro.mp4"),
+        )
+        assertEquals(
+            "VID_20261130_1…",
+            TimelineMath.formatClipDisplayName("VID_20261130_123456_HDR.mov"),
+        )
+        assertEquals(
+            "Видео",
+            TimelineMath.formatClipDisplayName("   ", fallback = "Видео"),
+        )
+        assertEquals(
+            "Клип",
+            TimelineMath.formatClipDisplayName(null),
+        )
+    }
 }

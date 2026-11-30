@@ -3,14 +3,13 @@ package com.cutline.app.ui.screens
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
@@ -43,7 +42,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.cutline.app.ui.theme.CutlineRadius
 import uniffi.cutline_ffi.FfiProxyConfig
 import uniffi.cutline_ffi.FfiProxyQuality
 import uniffi.cutline_ffi.FfiProxyResolution
@@ -52,7 +53,7 @@ import uniffi.cutline_ffi.ResolutionPresetInfo
 private const val CUSTOM_PRESET_ID = "custom"
 private val FPS_OPTIONS = listOf(24u, 30u, 60u)
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun NewProjectSheet(
     presets: List<ResolutionPresetInfo>,
@@ -85,16 +86,18 @@ fun NewProjectSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = CutlineRadius.SheetTopShape,
+        containerColor = MaterialTheme.colorScheme.surface,
         contentColor = MaterialTheme.colorScheme.onSurface,
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
-                .padding(bottom = 24.dp)
-                .navigationBarsPadding(),
+                .padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Text(
@@ -121,9 +124,11 @@ fun NewProjectSheet(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
 
-                FlowRow(
+                Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
                 ) {
                     presets.forEach { preset ->
                         val chipLabel = if (preset.id == "vertical_720") {
@@ -137,7 +142,14 @@ fun NewProjectSheet(
                                 selectedPresetId = preset.id
                                 localValidationError = null
                             },
-                            label = { Text(chipLabel) },
+                            label = {
+                                Text(
+                                    text = chipLabel,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
                         )
                     }
                     FilterChip(
@@ -146,7 +158,13 @@ fun NewProjectSheet(
                             selectedPresetId = CUSTOM_PRESET_ID
                             localValidationError = null
                         },
-                        label = { Text("Свой") },
+                        label = {
+                            Text(
+                                text = "Свой",
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        },
                     )
                 }
 
@@ -206,14 +224,18 @@ fun NewProjectSheet(
                                 count = FPS_OPTIONS.size,
                             ),
                         ) {
-                            Text("$fpsValue FPS")
+                            Text(
+                                text = "$fpsValue FPS",
+                                maxLines = 1,
+                                softWrap = false,
+                            )
                         }
                     }
                 }
             }
 
             Surface(
-                shape = RoundedCornerShape(12.dp),
+                shape = RoundedCornerShape(CutlineRadius.Card),
                 color = MaterialTheme.colorScheme.surfaceContainer,
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 modifier = Modifier.fillMaxWidth(),
@@ -292,13 +314,24 @@ fun NewProjectSheet(
                                     FfiProxyResolution.P540 to "540p",
                                     FfiProxyResolution.P720 to "720p",
                                 )
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                ) {
                                     resOptions.forEach { (preset, label) ->
                                         FilterChip(
                                             selected = proxyResolution == preset,
                                             enabled = proxyEnabled,
                                             onClick = { proxyResolution = preset },
-                                            label = { Text(label) },
+                                            label = {
+                                                Text(
+                                                    text = label,
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                )
+                                            },
                                         )
                                     }
                                 }
@@ -315,13 +348,24 @@ fun NewProjectSheet(
                                     FfiProxyQuality.MEDIUM to "Medium",
                                     FfiProxyQuality.HIGH to "High",
                                 )
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                ) {
                                     qualityOptions.forEach { (quality, label) ->
                                         FilterChip(
                                             selected = proxyQuality == quality,
                                             enabled = proxyEnabled,
                                             onClick = { proxyQuality = quality },
-                                            label = { Text(label) },
+                                            label = {
+                                                Text(
+                                                    text = label,
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                )
+                                            },
                                         )
                                     }
                                 }
@@ -380,12 +424,16 @@ fun NewProjectSheet(
                         ),
                     )
                 },
-                shape = RoundedCornerShape(12.dp),
+                shape = RoundedCornerShape(CutlineRadius.Pill),
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(48.dp),
             ) {
-                Text("Создать")
+                Text(
+                    text = "Создать",
+                    maxLines = 1,
+                    softWrap = false,
+                )
             }
         }
     }

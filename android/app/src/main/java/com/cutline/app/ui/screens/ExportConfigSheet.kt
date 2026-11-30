@@ -2,14 +2,14 @@ package com.cutline.app.ui.screens
 
 import android.content.Intent
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -50,10 +50,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.cutline.app.logging.CutlineLogger
 import com.cutline.app.media.ExportConfigBuilder
 import com.cutline.app.media.ExportState
+import com.cutline.app.ui.theme.CutlineRadius
 import uniffi.cutline_ffi.FfiExportConfig
 import uniffi.cutline_ffi.FfiExportFormat
 import uniffi.cutline_ffi.FfiTimelineSnapshot
@@ -62,7 +65,7 @@ import uniffi.cutline_ffi.calcRecommendedBitrate
 import java.util.Locale
 import kotlin.math.roundToInt
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ExportConfigSheet(
     snapshot: FfiTimelineSnapshot,
@@ -134,17 +137,19 @@ fun ExportConfigSheet(
             }
         },
         sheetState = sheetState,
-        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = CutlineRadius.SheetTopShape,
+        containerColor = MaterialTheme.colorScheme.surface,
         contentColor = MaterialTheme.colorScheme.onSurface,
     ) {
         Column(
             verticalArrangement = Arrangement.spacedBy(14.dp),
             modifier = Modifier
                 .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
-                .padding(bottom = 24.dp)
-                .navigationBarsPadding(),
+                .padding(bottom = 24.dp),
         ) {
             Text(
                 text = "Экспорт видео",
@@ -152,7 +157,7 @@ fun ExportConfigSheet(
             )
 
             Surface(
-                shape = RoundedCornerShape(10.dp),
+                shape = RoundedCornerShape(CutlineRadius.Card),
                 color = MaterialTheme.colorScheme.surfaceContainer,
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 modifier = Modifier.fillMaxWidth(),
@@ -161,6 +166,9 @@ fun ExportConfigSheet(
                     text = "${meta.width}×${meta.height} · ${meta.fps} FPS · Длительность ${formatDurationMmSs(targetDurationMs)}",
                     style = MaterialTheme.typography.titleSmall,
                     color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                 )
             }
@@ -340,7 +348,7 @@ fun ExportConfigSheet(
                                 onClick = { format = FfiExportFormat.MP4 },
                                 shape = SegmentedButtonDefaults.itemShape(0, 2),
                             ) {
-                                Text("MP4")
+                                Text("MP4", maxLines = 1, softWrap = false)
                             }
                             SegmentedButton(
                                 selected = false,
@@ -348,7 +356,7 @@ fun ExportConfigSheet(
                                 onClick = {},
                                 shape = SegmentedButtonDefaults.itemShape(1, 2),
                             ) {
-                                Text("MKV (скоро на ПК)")
+                                Text("MKV (ПК)", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }
@@ -370,7 +378,7 @@ fun ExportConfigSheet(
                                     onClick = { codec = item },
                                     shape = SegmentedButtonDefaults.itemShape(idx, codecs.size),
                                 ) {
-                                    Text(label)
+                                    Text(label, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                                 }
                             }
                         }
@@ -390,7 +398,7 @@ fun ExportConfigSheet(
                                     onClick = { isManualBitrate = manual },
                                     shape = SegmentedButtonDefaults.itemShape(idx, modes.size),
                                 ) {
-                                    Text(label)
+                                    Text(label, maxLines = 1, softWrap = false)
                                 }
                             }
                         }
@@ -398,16 +406,21 @@ fun ExportConfigSheet(
                         if (isManualBitrate) {
                             Row(
                                 horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Text(
                                     text = "Целевой битрейт",
                                     style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 1,
+                                    softWrap = false,
                                 )
                                 Text(
                                     text = String.format(Locale.US, "%.0f Мбит/с", manualBitrateMbps),
-                                    style = MaterialTheme.typography.labelMedium,
+                                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
                                     color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    softWrap = false,
                                 )
                             }
                             Slider(
@@ -434,12 +447,23 @@ fun ExportConfigSheet(
                             style = MaterialTheme.typography.titleSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                        ) {
                             ExportConfigBuilder.SUPPORTED_AUDIO_BITRATES_KBPS.forEach { kbps ->
                                 FilterChip(
                                     selected = audioBitrateKbps == kbps,
                                     onClick = { audioBitrateKbps = kbps },
-                                    label = { Text("$kbps kbps") },
+                                    label = {
+                                        Text(
+                                            text = "$kbps kbps",
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                    },
                                 )
                             }
                         }
@@ -488,10 +512,10 @@ fun ExportConfigSheet(
                                 onSaveConfig(buildCurrentConfig())
                                 onDismiss()
                             },
-                            shape = RoundedCornerShape(12.dp),
+                            shape = RoundedCornerShape(CutlineRadius.Pill),
                             modifier = Modifier.weight(0.45f),
                         ) {
-                            Text("Сохранить")
+                            Text("Сохранить", maxLines = 1, softWrap = false)
                         }
                         Button(
                             onClick = {
@@ -499,10 +523,10 @@ fun ExportConfigSheet(
                                 onSaveConfig(cfg)
                                 onStartExport(cfg, exportWorkAreaOnly && hasWorkArea)
                             },
-                            shape = RoundedCornerShape(12.dp),
+                            shape = RoundedCornerShape(CutlineRadius.Pill),
                             modifier = Modifier.weight(0.55f),
                         ) {
-                            Text("Экспортировать")
+                            Text("Экспортировать", maxLines = 1, softWrap = false)
                         }
                     }
                 }

@@ -7,6 +7,13 @@ import android.view.TextureView
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -27,9 +34,12 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -78,7 +88,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -100,8 +109,10 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.cutline.app.data.ProjectRepository
 import com.cutline.app.effects.EffectsRepository
@@ -113,6 +124,8 @@ import com.cutline.app.media.ProxyGenerator
 import com.cutline.app.media.ThumbnailCache
 import com.cutline.app.media.WorkAreaPrerenderer
 import com.cutline.app.playback.TimelinePlaybackController
+import com.cutline.app.ui.theme.CutlinePalette
+import com.cutline.app.ui.theme.CutlineRadius
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -437,32 +450,47 @@ fun EditorScreen(
         containerColor = MaterialTheme.colorScheme.background,
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         topBar = {
-            Column {
-                TopAppBar(
-                    navigationIcon = {
-                        IconButton(onClick = { handleBackWithAutosave() }) {
+            Surface(color = CutlinePalette.BgCanvas) {
+                Column {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .statusBarsPadding()
+                            .height(52.dp)
+                            .padding(horizontal = 4.dp),
+                    ) {
+                        IconButton(
+                            onClick = { handleBackWithAutosave() },
+                            modifier = Modifier.size(40.dp),
+                        ) {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
                                 contentDescription = "Назад",
+                                modifier = Modifier.size(21.dp),
                             )
                         }
-                    },
-                    title = {
-                        Column {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(horizontal = 4.dp),
+                        ) {
                             Text(
                                 text = snapshot.meta.name,
                                 style = MaterialTheme.typography.titleMedium,
                                 maxLines = 1,
+                                softWrap = false,
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
                                 text = "${snapshot.meta.width}×${snapshot.meta.height} · ${snapshot.meta.fps} FPS",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
-                    },
-                    actions = {
                         IconButton(
                             onClick = {
                                 playbackController.pause()
@@ -473,10 +501,12 @@ fun EditorScreen(
                                 }.onFailure { showError(it) }
                             },
                             enabled = snapshot.canUndo,
+                            modifier = Modifier.size(38.dp),
                         ) {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Outlined.Undo,
                                 contentDescription = "Отменить",
+                                modifier = Modifier.size(20.dp),
                             )
                         }
                         IconButton(
@@ -489,22 +519,22 @@ fun EditorScreen(
                                 }.onFailure { showError(it) }
                             },
                             enabled = snapshot.canRedo,
+                            modifier = Modifier.size(38.dp),
                         ) {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Outlined.Redo,
                                 contentDescription = "Повторить",
+                                modifier = Modifier.size(20.dp),
                             )
                         }
-                        IconButton(onClick = { showProxySheet = true }) {
+                        IconButton(
+                            onClick = { showProxySheet = true },
+                            modifier = Modifier.size(38.dp),
+                        ) {
                             Icon(
                                 imageVector = Icons.Outlined.HighQuality,
                                 contentDescription = "Прокси",
-                            )
-                        }
-                        IconButton(onClick = { showBeatSheet = true }) {
-                            Icon(
-                                imageVector = Icons.Outlined.GraphicEq,
-                                contentDescription = "Биты",
+                                modifier = Modifier.size(20.dp),
                             )
                         }
                         TextButton(
@@ -512,18 +542,25 @@ fun EditorScreen(
                                 playbackController.pause()
                                 showExportSheet = true
                             },
-                            contentPadding = PaddingValues(horizontal = 8.dp),
+                            shape = RoundedCornerShape(CutlineRadius.Pill),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                         ) {
                             Text(
                                 text = "Экспорт",
                                 style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                softWrap = false,
                             )
                         }
                         Box {
-                            IconButton(onClick = { showEditorMenu = true }) {
+                            IconButton(
+                                onClick = { showEditorMenu = true },
+                                modifier = Modifier.size(38.dp),
+                            ) {
                                 Icon(
                                     imageVector = Icons.Outlined.MoreVert,
                                     contentDescription = "Меню",
+                                    modifier = Modifier.size(20.dp),
                                 )
                             }
                             DropdownMenu(
@@ -531,7 +568,20 @@ fun EditorScreen(
                                 onDismissRequest = { showEditorMenu = false },
                             ) {
                                 DropdownMenuItem(
-                                    text = { Text("Магазин эффектов") },
+                                    text = { Text("Биты и темп", maxLines = 1, softWrap = false) },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Outlined.GraphicEq,
+                                            contentDescription = null,
+                                        )
+                                    },
+                                    onClick = {
+                                        showEditorMenu = false
+                                        showBeatSheet = true
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Магазин эффектов", maxLines = 1, softWrap = false) },
                                     leadingIcon = {
                                         Icon(
                                             imageVector = Icons.Outlined.Storefront,
@@ -545,7 +595,7 @@ fun EditorScreen(
                                     },
                                 )
                                 DropdownMenuItem(
-                                    text = { Text("Логи и диагностика") },
+                                    text = { Text("Логи и диагностика", maxLines = 1, softWrap = false) },
                                     leadingIcon = {
                                         Icon(
                                             imageVector = Icons.Outlined.Terminal,
@@ -559,15 +609,12 @@ fun EditorScreen(
                                 )
                             }
                         }
-                    },
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = MaterialTheme.colorScheme.background,
-                    ),
-                )
-                if (isImporting) {
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                } else {
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    }
+                    if (isImporting) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    } else {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    }
                 }
             }
         },
@@ -662,9 +709,9 @@ fun EditorScreen(
                     modifier = Modifier
                         .fillMaxHeight()
                         .aspectRatio(aspectRatio, matchHeightConstraintsFirst = true)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(Color.Black, RoundedCornerShape(8.dp))
-                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(8.dp)),
+                        .clip(RoundedCornerShape(CutlineRadius.Pill))
+                        .background(Color.Black, RoundedCornerShape(CutlineRadius.Pill))
+                        .border(1.dp, CutlinePalette.BorderSubtle, RoundedCornerShape(CutlineRadius.Pill)),
                 ) {
                     AndroidView(
                         factory = { ctx ->
@@ -1156,6 +1203,11 @@ private fun TransportAndWorkAreaBar(
     onClearWorkArea: () -> Unit,
     onPrerenderAction: () -> Unit,
 ) {
+    var showWorkAreaBar by remember { mutableStateOf(hasWorkArea) }
+    LaunchedEffect(hasWorkArea) {
+        if (hasWorkArea) showWorkAreaBar = true
+    }
+
     Surface(
         color = MaterialTheme.colorScheme.surface,
         modifier = Modifier.fillMaxWidth(),
@@ -1171,13 +1223,17 @@ private fun TransportAndWorkAreaBar(
                 Column {
                     Text(
                         text = formatTimecode(playheadMs, fps),
-                        style = MaterialTheme.typography.labelMedium,
+                        style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
                         color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        softWrap = false,
                     )
                     Text(
                         text = "/ ${formatTimecode(totalDurationMs, fps)}",
-                        style = MaterialTheme.typography.labelSmall,
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false,
                     )
                 }
 
@@ -1194,12 +1250,14 @@ private fun TransportAndWorkAreaBar(
                         Text(
                             text = "1к",
                             style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            softWrap = false,
                         )
                     }
 
                     Surface(
                         onClick = onTogglePlay,
-                        shape = RoundedCornerShape(10.dp),
+                        shape = RoundedCornerShape(CutlineRadius.Pill),
                         color = MaterialTheme.colorScheme.primary,
                         contentColor = MaterialTheme.colorScheme.onPrimary,
                     ) {
@@ -1219,6 +1277,8 @@ private fun TransportAndWorkAreaBar(
                         Text(
                             text = "1к",
                             style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            softWrap = false,
                         )
                         Icon(
                             imageVector = Icons.Outlined.ChevronRight,
@@ -1228,114 +1288,163 @@ private fun TransportAndWorkAreaBar(
                     }
                 }
 
-                Surface(
-                    onClick = onToggleSnap,
-                    shape = RoundedCornerShape(8.dp),
-                    color = if (snapEnabled) {
-                        MaterialTheme.colorScheme.primaryContainer
-                    } else {
-                        MaterialTheme.colorScheme.surfaceContainer
-                    },
-                    border = BorderStroke(
-                        1.dp,
-                        if (snapEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
-                    ),
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                    Surface(
+                        onClick = onToggleSnap,
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (snapEnabled) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainer
+                        },
+                        border = BorderStroke(
+                            1.dp,
+                            if (snapEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                        ),
                     ) {
-                        Icon(
-                            imageVector = Icons.Outlined.FilterCenterFocus,
-                            contentDescription = "Магнит",
-                            tint = if (snapEnabled) {
-                                MaterialTheme.colorScheme.onPrimaryContainer
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 6.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.FilterCenterFocus,
+                                contentDescription = "Магнит",
+                                tint = if (snapEnabled) {
+                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Text(
+                                text = if (snapEnabled) "Snap" else "Off",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (snapEnabled) {
+                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+
+                    Surface(
+                        onClick = { showWorkAreaBar = !showWorkAreaBar },
+                        shape = RoundedCornerShape(8.dp),
+                        color = when {
+                            showWorkAreaBar || hasWorkArea -> MaterialTheme.colorScheme.primaryContainer
+                            else -> MaterialTheme.colorScheme.surfaceContainer
+                        },
+                        border = BorderStroke(
+                            1.dp,
+                            when {
+                                isPrerenderReady -> Color(0xFF7EC898)
+                                showWorkAreaBar || hasWorkArea -> MaterialTheme.colorScheme.primary
+                                else -> MaterialTheme.colorScheme.outlineVariant
                             },
-                            modifier = Modifier.size(15.dp),
-                        )
+                        ),
+                    ) {
                         Text(
-                            text = if (snapEnabled) "Snap" else "Off",
+                            text = "Зона",
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (snapEnabled) {
-                                MaterialTheme.colorScheme.onPrimaryContainer
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
+                            color = when {
+                                isPrerenderReady -> Color(0xFF7EC898)
+                                showWorkAreaBar || hasWorkArea -> MaterialTheme.colorScheme.onPrimaryContainer
+                                else -> MaterialTheme.colorScheme.onSurfaceVariant
                             },
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
                         )
                     }
                 }
             }
 
-            // Work Area & Pre-render strip
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 12.dp, end = 12.dp, bottom = 6.dp),
+            // Collapsible compact 36dp Work Area & Pre-render strip
+            AnimatedVisibility(
+                visible = showWorkAreaBar,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut(),
             ) {
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    SmallChipButton(label = "[ Начало", onClick = onSetWorkAreaStart)
-                    SmallChipButton(label = "Конец ]", onClick = onSetWorkAreaEnd)
-                    if (hasWorkArea) {
-                        SmallChipButton(label = "Сброс", onClick = onClearWorkArea)
-                    }
-                }
-
-                val prerenderText = when (prerenderState) {
-                    is PrerenderState.Rendering -> "Рендер ${prerenderState.progressPercent}% ×"
-                    is PrerenderState.Ready -> if (isPrerenderReady) "Готово" else "Предрендер"
-                    is PrerenderState.Failed -> "Повтор"
-                    PrerenderState.Idle -> "Предрендер"
-                }
-
-                Surface(
-                    onClick = { if (hasWorkArea) onPrerenderAction() },
-                    shape = RoundedCornerShape(8.dp),
-                    color = when {
-                        isPrerenderReady -> Color(0xFF1E3325)
-                        hasWorkArea -> MaterialTheme.colorScheme.surfaceContainerHigh
-                        else -> MaterialTheme.colorScheme.surfaceContainer
-                    },
-                    border = BorderStroke(
-                        1.dp,
-                        if (isPrerenderReady) Color(0xFF7EC898) else MaterialTheme.colorScheme.outlineVariant,
-                    ),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(36.dp)
+                        .horizontalScroll(rememberScrollState())
+                        .padding(start = 12.dp, end = 12.dp, bottom = 6.dp),
                 ) {
                     Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
                     ) {
-                        Icon(
-                            imageVector = if (isPrerenderReady) {
-                                Icons.Outlined.CheckCircleOutline
-                            } else {
-                                Icons.Outlined.Bolt
-                            },
-                            contentDescription = "Предрендер зоны",
-                            tint = when {
-                                isPrerenderReady -> Color(0xFF7EC898)
-                                hasWorkArea -> MaterialTheme.colorScheme.onSurface
-                                else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
-                            },
-                            modifier = Modifier.size(14.dp),
-                        )
-                        Text(
-                            text = prerenderText,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = when {
-                                isPrerenderReady -> Color(0xFF7EC898)
-                                hasWorkArea -> MaterialTheme.colorScheme.onSurface
-                                else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
-                            },
-                        )
+                        SmallChipButton(label = "[ Начало", onClick = onSetWorkAreaStart)
+                        SmallChipButton(label = "Конец ]", onClick = onSetWorkAreaEnd)
+                        if (hasWorkArea) {
+                            SmallChipButton(label = "Сброс", onClick = onClearWorkArea)
+                        }
+                    }
+
+                    val prerenderText = when (prerenderState) {
+                        is PrerenderState.Rendering -> "Рендер ${prerenderState.progressPercent}% ×"
+                        is PrerenderState.Ready -> if (isPrerenderReady) "Готово" else "Предрендер"
+                        is PrerenderState.Failed -> "Повтор"
+                        PrerenderState.Idle -> "Предрендер"
+                    }
+
+                    Spacer(modifier = Modifier.size(8.dp))
+
+                    Surface(
+                        onClick = { if (hasWorkArea) onPrerenderAction() },
+                        shape = RoundedCornerShape(8.dp),
+                        color = when {
+                            isPrerenderReady -> Color(0xFF1E3325)
+                            hasWorkArea -> MaterialTheme.colorScheme.surfaceContainerHigh
+                            else -> MaterialTheme.colorScheme.surfaceContainer
+                        },
+                        border = BorderStroke(
+                            1.dp,
+                            if (isPrerenderReady) Color(0xFF7EC898) else MaterialTheme.colorScheme.outlineVariant,
+                        ),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (isPrerenderReady) {
+                                    Icons.Outlined.CheckCircleOutline
+                                } else {
+                                    Icons.Outlined.Bolt
+                                },
+                                contentDescription = "Предрендер зоны",
+                                tint = when {
+                                    isPrerenderReady -> Color(0xFF7EC898)
+                                    hasWorkArea -> MaterialTheme.colorScheme.onSurface
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                                },
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Text(
+                                text = prerenderText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = when {
+                                    isPrerenderReady -> Color(0xFF7EC898)
+                                    hasWorkArea -> MaterialTheme.colorScheme.onSurface
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                                },
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
                     }
                 }
             }
@@ -1397,6 +1506,8 @@ private fun SmallChipButton(
             text = label,
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            softWrap = false,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
         )
     }
@@ -1432,113 +1543,119 @@ private fun EditorBottomToolbar(
     ) {
         Column {
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterHorizontally),
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 6.dp, vertical = 8.dp),
-            ) {
-                if (selectedClip == null) {
-                    ToolbarActionItem(
-                        icon = Icons.Outlined.Videocam,
-                        label = "+ Видео",
-                        onClick = onAddVideo,
-                        modifier = Modifier.widthIn(min = 58.dp).padding(horizontal = 4.dp),
-                    )
-                    ToolbarActionItem(
-                        icon = Icons.Outlined.Audiotrack,
-                        label = "+ Аудио",
-                        onClick = onAddAudio,
-                        modifier = Modifier.widthIn(min = 58.dp).padding(horizontal = 4.dp),
-                    )
-                    Box(modifier = Modifier.widthIn(min = 64.dp).padding(horizontal = 4.dp)) {
+            AnimatedContent(
+                targetState = (selectedClip != null) to selectedClipIsVideo,
+                transitionSpec = { fadeIn() togetherWith fadeOut() },
+                label = "BottomToolbarMode",
+            ) { (hasSelection, isVideoClip) ->
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterHorizontally),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 6.dp, vertical = 6.dp),
+                ) {
+                    if (!hasSelection) {
                         ToolbarActionItem(
-                            icon = Icons.Outlined.Layers,
-                            label = "+ Дорожка",
-                            onClick = onOpenTrackMenu,
+                            icon = Icons.Outlined.Videocam,
+                            label = "+ Видео",
+                            onClick = onAddVideo,
+                            modifier = Modifier.widthIn(min = 58.dp).padding(horizontal = 4.dp),
                         )
-                        DropdownMenu(
-                            expanded = showTrackMenu,
-                            onDismissRequest = onDismissTrackMenu,
-                        ) {
-                            DropdownMenuItem(
-                                text = { Text("Видеодорожка") },
-                                onClick = { onAddTrack(FfiTrackKind.VIDEO) },
+                        ToolbarActionItem(
+                            icon = Icons.Outlined.Audiotrack,
+                            label = "+ Аудио",
+                            onClick = onAddAudio,
+                            modifier = Modifier.widthIn(min = 58.dp).padding(horizontal = 4.dp),
+                        )
+                        Box(modifier = Modifier.widthIn(min = 64.dp).padding(horizontal = 4.dp)) {
+                            ToolbarActionItem(
+                                icon = Icons.Outlined.Layers,
+                                label = "+ Дорожка",
+                                onClick = onOpenTrackMenu,
                             )
-                            DropdownMenuItem(
-                                text = { Text("Аудиодорожка") },
-                                onClick = { onAddTrack(FfiTrackKind.AUDIO) },
+                            DropdownMenu(
+                                expanded = showTrackMenu,
+                                onDismissRequest = onDismissTrackMenu,
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Видеодорожка", maxLines = 1, softWrap = false) },
+                                    onClick = { onAddTrack(FfiTrackKind.VIDEO) },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Аудиодорожка", maxLines = 1, softWrap = false) },
+                                    onClick = { onAddTrack(FfiTrackKind.AUDIO) },
+                                )
+                            }
+                        }
+                        ToolbarActionItem(
+                            icon = Icons.Outlined.MovieFilter,
+                            label = "Нарезка",
+                            onClick = onOpenSlicer,
+                            modifier = Modifier.widthIn(min = 58.dp).padding(horizontal = 4.dp),
+                        )
+                        ToolbarActionItem(
+                            icon = Icons.Outlined.GraphicEq,
+                            label = "Биты",
+                            onClick = onOpenBeats,
+                            modifier = Modifier.widthIn(min = 54.dp).padding(horizontal = 4.dp),
+                        )
+                        ToolbarActionItem(
+                            icon = Icons.Outlined.Storefront,
+                            label = "Магазин",
+                            onClick = onOpenStore,
+                            modifier = Modifier.widthIn(min = 58.dp).padding(horizontal = 4.dp),
+                        )
+                    } else {
+                        if (isVideoClip) {
+                            ToolbarActionItem(
+                                icon = Icons.Outlined.AutoFixHigh,
+                                label = "Эффекты",
+                                onClick = onOpenClipEffects,
+                                modifier = Modifier.widthIn(min = 60.dp).padding(horizontal = 4.dp),
+                            )
+                            ToolbarActionItem(
+                                icon = Icons.AutoMirrored.Outlined.CompareArrows,
+                                label = "Переход",
+                                onClick = onOpenClipTransition,
+                                modifier = Modifier.widthIn(min = 60.dp).padding(horizontal = 4.dp),
                             )
                         }
-                    }
-                    ToolbarActionItem(
-                        icon = Icons.Outlined.MovieFilter,
-                        label = "Нарезка",
-                        onClick = onOpenSlicer,
-                        modifier = Modifier.widthIn(min = 58.dp).padding(horizontal = 4.dp),
-                    )
-                    ToolbarActionItem(
-                        icon = Icons.Outlined.GraphicEq,
-                        label = "Биты",
-                        onClick = onOpenBeats,
-                        modifier = Modifier.widthIn(min = 54.dp).padding(horizontal = 4.dp),
-                    )
-                    ToolbarActionItem(
-                        icon = Icons.Outlined.Storefront,
-                        label = "Магазин",
-                        onClick = onOpenStore,
-                        modifier = Modifier.widthIn(min = 58.dp).padding(horizontal = 4.dp),
-                    )
-                } else {
-                    if (selectedClipIsVideo) {
                         ToolbarActionItem(
-                            icon = Icons.Outlined.AutoFixHigh,
-                            label = "Эффекты",
-                            onClick = onOpenClipEffects,
+                            icon = Icons.Outlined.ContentCut,
+                            label = "Разрезать",
+                            enabled = canSplit,
+                            onClick = onSplitClip,
+                            modifier = Modifier.widthIn(min = 62.dp).padding(horizontal = 4.dp),
+                        )
+                        ToolbarActionItem(
+                            icon = Icons.Outlined.Speed,
+                            label = "Скорость",
+                            onClick = onOpenSpeed,
                             modifier = Modifier.widthIn(min = 60.dp).padding(horizontal = 4.dp),
                         )
                         ToolbarActionItem(
-                            icon = Icons.AutoMirrored.Outlined.CompareArrows,
-                            label = "Переход",
-                            onClick = onOpenClipTransition,
-                            modifier = Modifier.widthIn(min = 60.dp).padding(horizontal = 4.dp),
+                            icon = Icons.Outlined.ContentCopy,
+                            label = "Дубль",
+                            onClick = onDuplicateClip,
+                            modifier = Modifier.widthIn(min = 54.dp).padding(horizontal = 4.dp),
+                        )
+                        ToolbarActionItem(
+                            icon = Icons.Outlined.DeleteOutline,
+                            label = "Удалить",
+                            tint = MaterialTheme.colorScheme.error,
+                            onClick = onDeleteClip,
+                            modifier = Modifier.widthIn(min = 58.dp).padding(horizontal = 4.dp),
+                        )
+                        ToolbarActionItem(
+                            icon = Icons.Outlined.Close,
+                            label = "Снять",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            onClick = onClearSelection,
+                            modifier = Modifier.widthIn(min = 52.dp).padding(horizontal = 4.dp),
                         )
                     }
-                    ToolbarActionItem(
-                        icon = Icons.Outlined.ContentCut,
-                        label = "Разрезать",
-                        enabled = canSplit,
-                        onClick = onSplitClip,
-                        modifier = Modifier.widthIn(min = 62.dp).padding(horizontal = 4.dp),
-                    )
-                    ToolbarActionItem(
-                        icon = Icons.Outlined.Speed,
-                        label = "Скорость",
-                        onClick = onOpenSpeed,
-                        modifier = Modifier.widthIn(min = 60.dp).padding(horizontal = 4.dp),
-                    )
-                    ToolbarActionItem(
-                        icon = Icons.Outlined.ContentCopy,
-                        label = "Дубль",
-                        onClick = onDuplicateClip,
-                        modifier = Modifier.widthIn(min = 54.dp).padding(horizontal = 4.dp),
-                    )
-                    ToolbarActionItem(
-                        icon = Icons.Outlined.DeleteOutline,
-                        label = "Удалить",
-                        tint = MaterialTheme.colorScheme.error,
-                        onClick = onDeleteClip,
-                        modifier = Modifier.widthIn(min = 58.dp).padding(horizontal = 4.dp),
-                    )
-                    ToolbarActionItem(
-                        icon = Icons.Outlined.Close,
-                        label = "Снять",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        onClick = onClearSelection,
-                        modifier = Modifier.widthIn(min = 52.dp).padding(horizontal = 4.dp),
-                    )
                 }
             }
         }
@@ -1559,8 +1676,10 @@ private fun ToolbarActionItem(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(3.dp),
         modifier = modifier
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(CutlineRadius.Pill))
             .clickable(enabled = enabled, onClick = onClick)
-            .padding(vertical = 4.dp),
+            .padding(horizontal = 4.dp, vertical = 5.dp),
     ) {
         Icon(
             imageVector = icon,
@@ -1570,9 +1689,11 @@ private fun ToolbarActionItem(
         )
         Text(
             text = label,
-            style = MaterialTheme.typography.labelSmall,
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp, lineHeight = 13.sp),
             color = effectiveTint,
             maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -1604,12 +1725,23 @@ private fun ClipSpeedDialog(
                     onValueChange = { speed = (it * 20f).toInt() / 20f },
                     valueRange = 0.25f..4.0f,
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                ) {
                     presets.forEach { p ->
                         FilterChip(
                             selected = abs(speed - p) < 0.03f,
                             onClick = { speed = p },
-                            label = { Text("${p}x") },
+                            label = {
+                                Text(
+                                    text = "${p}x",
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            },
                         )
                     }
                 }

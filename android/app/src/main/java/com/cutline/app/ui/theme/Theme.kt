@@ -1,7 +1,9 @@
 package com.cutline.app.ui.theme
 
 import android.os.Build
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Shapes
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
@@ -10,34 +12,68 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
+/**
+ * 4-level dark Pro Editor surface tokens + subtle 1dp borders and crisp monochrome accent.
+ */
+object CutlinePalette {
+    val BgCanvas = Color(0xFF09090B)
+    val SurfacePanel = Color(0xFF121216)
+    val SurfaceCard = Color(0xFF1A1A20)
+    val SurfaceRaised = Color(0xFF24242C)
+    val BorderSubtle = Color(0xFF2A2A33)
+    val AccentPrimary = Color(0xFFF4F4F7)
+    val TextPrimary = Color(0xFFF4F4F7)
+    val TextSecondary = Color(0xFF9494A3)
+    val TextMuted = Color(0xFF626270)
+    val ClipChipOverlay = Color(0x9909090B)
+    val WorkAreaAccent = Color(0xFF6BA6FF)
+}
+
+object CutlineRadius {
+    val Clip = 6.dp
+    val Pill = 10.dp
+    val Card = 14.dp
+    val SheetTop = 20.dp
+    val SheetTopShape = RoundedCornerShape(topStart = SheetTop, topEnd = SheetTop)
+}
+
+private val CutlineShapes = Shapes(
+    extraSmall = RoundedCornerShape(CutlineRadius.Clip),
+    small = RoundedCornerShape(CutlineRadius.Pill),
+    medium = RoundedCornerShape(CutlineRadius.Card),
+    large = RoundedCornerShape(16.dp),
+    extraLarge = RoundedCornerShape(CutlineRadius.SheetTop),
+)
+
 private val CutlineDarkColorScheme = darkColorScheme(
-    primary = Color(0xFFD8DEE9),
-    onPrimary = Color(0xFF111317),
-    primaryContainer = Color(0xFF2B3038),
-    onPrimaryContainer = Color(0xFFECEFF4),
-    secondary = Color(0xFFA0A8B5),
-    onSecondary = Color(0xFF16181D),
-    secondaryContainer = Color(0xFF22262D),
-    onSecondaryContainer = Color(0xFFD8DEE9),
-    tertiary = Color(0xFF8FA3B8),
-    onTertiary = Color(0xFF13181F),
-    tertiaryContainer = Color(0xFF232B35),
-    onTertiaryContainer = Color(0xFFD4E0EC),
-    background = Color(0xFF0F1012),
-    onBackground = Color(0xFFECEDF0),
-    surface = Color(0xFF131518),
-    onSurface = Color(0xFFECEDF0),
-    surfaceVariant = Color(0xFF1D2025),
-    onSurfaceVariant = Color(0xFF9CA3AF),
-    surfaceContainerLowest = Color(0xFF0C0D0F),
-    surfaceContainerLow = Color(0xFF16181C),
-    surfaceContainer = Color(0xFF1B1E23),
-    surfaceContainerHigh = Color(0xFF22262C),
-    surfaceContainerHighest = Color(0xFF2A2E36),
-    outline = Color(0xFF363B44),
-    outlineVariant = Color(0xFF252930),
+    primary = CutlinePalette.AccentPrimary,
+    onPrimary = CutlinePalette.BgCanvas,
+    primaryContainer = CutlinePalette.SurfaceRaised,
+    onPrimaryContainer = CutlinePalette.TextPrimary,
+    secondary = CutlinePalette.TextSecondary,
+    onSecondary = CutlinePalette.BgCanvas,
+    secondaryContainer = CutlinePalette.SurfaceCard,
+    onSecondaryContainer = CutlinePalette.TextPrimary,
+    tertiary = CutlinePalette.WorkAreaAccent,
+    onTertiary = CutlinePalette.BgCanvas,
+    tertiaryContainer = Color(0xFF1A2538),
+    onTertiaryContainer = Color(0xFFD6E6FF),
+    background = CutlinePalette.BgCanvas,
+    onBackground = CutlinePalette.TextPrimary,
+    surface = CutlinePalette.SurfacePanel,
+    onSurface = CutlinePalette.TextPrimary,
+    surfaceVariant = CutlinePalette.SurfaceCard,
+    onSurfaceVariant = CutlinePalette.TextSecondary,
+    surfaceContainerLowest = CutlinePalette.BgCanvas,
+    surfaceContainerLow = CutlinePalette.SurfacePanel,
+    surfaceContainer = CutlinePalette.SurfaceCard,
+    surfaceContainerHigh = CutlinePalette.SurfaceRaised,
+    surfaceContainerHighest = Color(0xFF2D2D36),
+    outline = Color(0xFF3A3A46),
+    outlineVariant = CutlinePalette.BorderSubtle,
     error = Color(0xFFE07A7A),
     onError = Color(0xFF2B0B0B),
     errorContainer = Color(0xFF441B1B),
@@ -98,6 +134,7 @@ fun CutlineTheme(
 
     MaterialTheme(
         colorScheme = colorScheme,
+        shapes = CutlineShapes,
         typography = CutlineTypography,
         content = content,
     )

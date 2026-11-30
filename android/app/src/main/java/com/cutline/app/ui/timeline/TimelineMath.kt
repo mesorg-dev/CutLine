@@ -136,4 +136,45 @@ object TimelineMath {
             endTile = endTile,
         )
     }
+
+    /**
+     * Produces a compact Pro Editor clip label (max ~15 chars).
+     * Strips directory paths and common media extensions, and abbreviates long hex/UUID hashes
+     * such as `9851255cf541a10fd05ccbb634.mp4` into `9851…634`.
+     */
+    fun formatClipDisplayName(
+        rawName: String?,
+        fallback: String = "Клип",
+        maxLength: Int = 15,
+    ): String {
+        val safeMax = maxLength.coerceAtLeast(6)
+        val fileName = rawName
+            ?.substringAfterLast('/')
+            ?.substringAfterLast('\\')
+            ?.trim()
+            .orEmpty()
+        if (fileName.isEmpty()) return fallback
+
+        val dotIdx = fileName.lastIndexOf('.')
+        val stem = if (dotIdx > 0 && fileName.length - dotIdx - 1 in 2..5) {
+            fileName.substring(0, dotIdx).trim()
+        } else {
+            fileName
+        }
+        if (stem.isEmpty()) return fallback
+
+        val compactHex = stem.filterNot { it == '-' || it == '_' }
+        val isHexHash = compactHex.length >= 12 && compactHex.all {
+            it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F'
+        }
+        if (isHexHash) {
+            return "${compactHex.take(4)}…${compactHex.takeLast(3)}"
+        }
+
+        return if (stem.length <= safeMax) {
+            stem
+        } else {
+            "${stem.take(safeMax - 1).trimEnd()}…"
+        }
+    }
 }

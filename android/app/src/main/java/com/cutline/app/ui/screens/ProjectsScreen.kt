@@ -46,8 +46,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.cutline.app.ui.theme.CutlineRadius
 import uniffi.cutline_ffi.FfiProjectMeta
 import uniffi.cutline_ffi.FfiProxyConfig
 import uniffi.cutline_ffi.FfiProxyQuality
@@ -87,14 +89,17 @@ fun ProjectsScreen(
                                 color = MaterialTheme.colorScheme.onBackground,
                             )
                             Surface(
-                                shape = RoundedCornerShape(6.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainer,
                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                             ) {
                                 Text(
                                     text = "core v$coreVersion",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                                 )
                             }
@@ -123,6 +128,7 @@ fun ProjectsScreen(
         floatingActionButton = {
             ExtendedFloatingActionButton(
                 onClick = onNewProjectClick,
+                shape = RoundedCornerShape(CutlineRadius.Card),
                 containerColor = MaterialTheme.colorScheme.primary,
                 contentColor = MaterialTheme.colorScheme.onPrimary,
                 icon = {
@@ -131,7 +137,13 @@ fun ProjectsScreen(
                         contentDescription = null,
                     )
                 },
-                text = { Text("Новый проект") },
+                text = {
+                    Text(
+                        text = "Новый проект",
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                },
             )
         },
     ) { innerPadding ->
@@ -224,7 +236,7 @@ private fun CrashBanner(
     modifier: Modifier = Modifier,
 ) {
     Surface(
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(CutlineRadius.Card),
         color = MaterialTheme.colorScheme.errorContainer,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f)),
         modifier = modifier.fillMaxWidth(),
@@ -257,12 +269,16 @@ private fun CrashBanner(
                     Text(
                         text = "Скрыть",
                         color = MaterialTheme.colorScheme.onErrorContainer,
+                        maxLines = 1,
+                        softWrap = false,
                     )
                 }
                 TextButton(onClick = onOpenLog) {
                     Text(
                         text = "Открыть лог",
                         color = MaterialTheme.colorScheme.onErrorContainer,
+                        maxLines = 1,
+                        softWrap = false,
                     )
                 }
             }
@@ -281,17 +297,17 @@ private fun EmptyProjectsState(modifier: Modifier = Modifier) {
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Surface(
-                shape = RoundedCornerShape(14.dp),
+                shape = RoundedCornerShape(CutlineRadius.Card),
                 color = MaterialTheme.colorScheme.surfaceContainer,
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                modifier = Modifier.size(56.dp),
+                modifier = Modifier.size(64.dp),
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
                         imageVector = Icons.Outlined.MovieCreation,
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(26.dp),
+                        tint = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.size(28.dp),
                     )
                 }
             }
@@ -300,11 +316,13 @@ private fun EmptyProjectsState(modifier: Modifier = Modifier) {
                 text = "Проектов пока нет",
                 style = MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.onSurface,
+                textAlign = TextAlign.Center,
             )
             Text(
-                text = "Нажмите «Новый проект», чтобы задать разрешение, FPS и параметры прокси.",
+                text = "Создайте новый проект, чтобы настроить формат кадра, FPS и параметры прокси-кэша.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
             )
         }
     }
@@ -324,9 +342,9 @@ private fun ProjectCard(
 
     Card(
         onClick = onClick,
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(CutlineRadius.Card),
         colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+            containerColor = MaterialTheme.colorScheme.surfaceContainer,
         ),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = Modifier.fillMaxWidth(),
@@ -382,7 +400,7 @@ private fun ProjectCard(
 @Composable
 private fun MetaBadge(text: String) {
     Surface(
-        shape = RoundedCornerShape(6.dp),
+        shape = RoundedCornerShape(8.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
     ) {
@@ -390,6 +408,9 @@ private fun MetaBadge(text: String) {
             text = text,
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSecondaryContainer,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
         )
     }

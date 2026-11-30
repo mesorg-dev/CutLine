@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -27,7 +28,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.ChevronLeft
@@ -66,6 +69,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -76,6 +80,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import com.cutline.app.logging.CutlineLogger
 import com.cutline.app.media.ThumbnailCache
+import com.cutline.app.ui.theme.CutlineRadius
 import com.cutline.app.ui.timeline.TimelineMath
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -199,16 +204,19 @@ fun SlicerSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = CutlineRadius.SheetTopShape,
+        containerColor = MaterialTheme.colorScheme.surface,
         contentColor = MaterialTheme.colorScheme.onSurface,
     ) {
         Column(
             verticalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier
                 .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp)
-                .padding(bottom = 20.dp)
-                .navigationBarsPadding(),
+                .padding(bottom = 24.dp),
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -218,14 +226,23 @@ fun SlicerSheet(
                 Text(
                     text = "Нарезчик (Slicer)",
                     style = MaterialTheme.typography.titleLarge,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
                 FilledTonalButton(
                     onClick = onImportVideo,
+                    shape = RoundedCornerShape(CutlineRadius.Pill),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                 ) {
                     Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("Импорт видео")
+                    Text(
+                        text = "Импорт видео",
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
             }
 
@@ -240,8 +257,9 @@ fun SlicerSheet(
                             },
                             label = {
                                 Text(
-                                    text = asset.displayName,
+                                    text = TimelineMath.formatClipDisplayName(asset.displayName, fallback = "Видео"),
                                     maxLines = 1,
+                                    softWrap = false,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             },
@@ -252,7 +270,7 @@ fun SlicerSheet(
 
             if (activeAsset == null) {
                 Surface(
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(CutlineRadius.Card),
                     color = MaterialTheme.colorScheme.surfaceContainer,
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                     modifier = Modifier.fillMaxWidth(),
@@ -349,8 +367,10 @@ fun SlicerSheet(
                     ) {
                         Text(
                             text = "${formatSliceTimecode(currentPosMs, fps)} / ${formatSliceTimecode(durationMs, fps)}",
-                            style = MaterialTheme.typography.labelMedium,
+                            style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false,
                         )
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -369,10 +389,11 @@ fun SlicerSheet(
                                     currentPosMs = target
                                     player.seekTo(target)
                                 },
+                                shape = RoundedCornerShape(CutlineRadius.Pill),
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                             ) {
                                 Icon(Icons.Outlined.ChevronLeft, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Text("1к")
+                                Text("1к", maxLines = 1, softWrap = false)
                             }
                             Button(
                                 onClick = {
@@ -386,6 +407,7 @@ fun SlicerSheet(
                                         player.play()
                                     }
                                 },
+                                shape = RoundedCornerShape(CutlineRadius.Pill),
                                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
                             ) {
                                 Icon(
@@ -407,9 +429,10 @@ fun SlicerSheet(
                                     currentPosMs = target
                                     player.seekTo(target)
                                 },
+                                shape = RoundedCornerShape(CutlineRadius.Pill),
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                             ) {
-                                Text("1к")
+                                Text("1к", maxLines = 1, softWrap = false)
                                 Icon(Icons.Outlined.ChevronRight, contentDescription = null, modifier = Modifier.size(16.dp))
                             }
                         }
@@ -429,15 +452,22 @@ fun SlicerSheet(
                             }
                             errorMessage = null
                         },
-                        shape = RoundedCornerShape(10.dp),
+                        shape = RoundedCornerShape(CutlineRadius.Pill),
                         modifier = Modifier.weight(1f),
                     ) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text("[ Начало (In)", style = MaterialTheme.typography.labelMedium)
+                            Text(
+                                text = "[ Начало (In)",
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
                             Text(
                                 text = formatSliceTimecode(inMs, fps),
-                                style = MaterialTheme.typography.labelSmall,
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                softWrap = false,
                             )
                         }
                     }
@@ -447,15 +477,22 @@ fun SlicerSheet(
                             outMs = currentPosMs
                             errorMessage = null
                         },
-                        shape = RoundedCornerShape(10.dp),
+                        shape = RoundedCornerShape(CutlineRadius.Pill),
                         modifier = Modifier.weight(1f),
                     ) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text("Конец (Out) ]", style = MaterialTheme.typography.labelMedium)
+                            Text(
+                                text = "Конец (Out) ]",
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
                             Text(
                                 text = formatSliceTimecode(outMs, fps),
-                                style = MaterialTheme.typography.labelSmall,
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                softWrap = false,
                             )
                         }
                     }
@@ -491,9 +528,13 @@ fun SlicerSheet(
                                 errorMessage = err.message ?: "Неверный интервал"
                             }
                         },
-                        shape = RoundedCornerShape(10.dp),
+                        shape = RoundedCornerShape(CutlineRadius.Pill),
                     ) {
-                        Text("+ В пул")
+                        Text(
+                            text = "+ В пул",
+                            maxLines = 1,
+                            softWrap = false,
+                        )
                     }
                 }
 
@@ -516,21 +557,29 @@ fun SlicerSheet(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
 
-                LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(170.dp),
-                ) {
-                    items(visibleSegments, key = { it.id }) { seg ->
-                        SegmentCard(
-                            segment = seg,
-                            asset = activeAsset,
-                            useProxies = useProxies,
-                            thumbnailCache = thumbnailCache,
-                            onAddToTimeline = { onAddSegmentToTimeline(seg.id) },
-                            onDelete = { onDeleteSegment(seg.id) },
-                        )
+                if (visibleSegments.isEmpty()) {
+                    Text(
+                        text = "Отметьте начало и конец клипа и нажмите «+ В пул».",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(170.dp),
+                    ) {
+                        items(visibleSegments, key = { it.id }) { seg ->
+                            SegmentCard(
+                                segment = seg,
+                                asset = activeAsset,
+                                useProxies = useProxies,
+                                thumbnailCache = thumbnailCache,
+                                onAddToTimeline = { onAddSegmentToTimeline(seg.id) },
+                                onDelete = { onDeleteSegment(seg.id) },
+                            )
+                        }
                     }
                 }
             }
@@ -615,7 +664,11 @@ private fun SegmentCard(
                 onClick = onAddToTimeline,
                 contentPadding = PaddingValues(horizontal = 8.dp),
             ) {
-                Text("+ На таймлайн")
+                Text(
+                    text = "+ На таймлайн",
+                    maxLines = 1,
+                    softWrap = false,
+                )
             }
 
             IconButton(

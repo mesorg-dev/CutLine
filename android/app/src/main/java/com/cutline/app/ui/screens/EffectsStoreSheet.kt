@@ -9,13 +9,13 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.DeleteOutline
@@ -52,6 +52,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.cutline.app.effects.EffectsRepository
+import com.cutline.app.ui.theme.CutlineRadius
 import kotlinx.coroutines.launch
 import uniffi.cutline_ffi.FfiCatalogEntry
 import uniffi.cutline_ffi.FfiCatalogIndex
@@ -108,16 +109,19 @@ fun EffectsStoreSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = CutlineRadius.SheetTopShape,
+        containerColor = MaterialTheme.colorScheme.surface,
         contentColor = MaterialTheme.colorScheme.onSurface,
     ) {
         Column(
             verticalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier
                 .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp)
-                .padding(bottom = 20.dp)
-                .navigationBarsPadding(),
+                .padding(bottom = 24.dp),
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -128,11 +132,17 @@ fun EffectsStoreSheet(
                     Text(
                         text = "Магазин эффектов",
                         style = MaterialTheme.typography.titleLarge,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
                     )
                     Text(
                         text = "Занято на устройстве: ${formatStorageBytes(totalBytes)}",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -145,6 +155,7 @@ fun EffectsStoreSheet(
                     FilledTonalButton(
                         onClick = { refreshCatalog() },
                         enabled = !isLoadingCatalog,
+                        shape = RoundedCornerShape(CutlineRadius.Pill),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                     ) {
                         Icon(
@@ -152,14 +163,19 @@ fun EffectsStoreSheet(
                             contentDescription = null,
                             modifier = Modifier.size(16.dp),
                         )
-                        Text(" Обновить", style = MaterialTheme.typography.labelMedium)
+                        Text(
+                            text = " Обновить",
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
                     }
                 }
             }
 
             AnimatedVisibility(visible = showUrlSettings) {
                 Surface(
-                    shape = RoundedCornerShape(10.dp),
+                    shape = RoundedCornerShape(CutlineRadius.Card),
                     color = MaterialTheme.colorScheme.surfaceContainer,
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                     modifier = Modifier.fillMaxWidth(),
@@ -211,7 +227,11 @@ fun EffectsStoreSheet(
                         onClick = { selectedTab = idx },
                         shape = SegmentedButtonDefaults.itemShape(idx, tabs.size),
                     ) {
-                        Text(label)
+                        Text(
+                            text = label,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
                     }
                 }
             }
@@ -250,7 +270,7 @@ fun EffectsStoreSheet(
 
             if (filteredEntries.isEmpty() && !isLoadingCatalog) {
                 Surface(
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(CutlineRadius.Card),
                     color = MaterialTheme.colorScheme.surfaceContainer,
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                     modifier = Modifier.fillMaxWidth(),
@@ -263,13 +283,11 @@ fun EffectsStoreSheet(
                     )
                 }
             } else {
-                LazyColumn(
+                Column(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 360.dp),
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    items(filteredEntries, key = { it.id }) { entry ->
+                    filteredEntries.forEach { entry ->
                         val isInstalled = entry.id in installedIds
                         val isBusy = entry.id in busyIds
                         CatalogPackageCard(
@@ -320,8 +338,12 @@ private fun CatalogPackageCard(
     onDownload: () -> Unit,
     onDelete: () -> Unit,
 ) {
+    val categoryLabel = when (entry.kind) {
+        FfiEffectKind.EFFECT -> "Эффект"
+        FfiEffectKind.TRANSITION -> "Переход"
+    }
     Surface(
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(CutlineRadius.Card),
         color = MaterialTheme.colorScheme.surfaceContainer,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = Modifier.fillMaxWidth(),
@@ -334,21 +356,40 @@ private fun CatalogPackageCard(
             Column(modifier = Modifier.weight(1f)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Text(
                         text = entry.name,
                         style = MaterialTheme.typography.titleSmall,
                         maxLines = 1,
+                        softWrap = false,
                         overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
                     )
-                    Text(
-                        text = "v${entry.version} · ${formatStorageBytes(entry.sizeBytes.toLong())}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    ) {
+                        Text(
+                            text = categoryLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
+                    }
                 }
                 Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = "v${entry.version} · ${formatStorageBytes(entry.sizeBytes.toLong())}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+                Spacer(modifier = Modifier.height(3.dp))
                 Text(
                     text = entry.description,
                     style = MaterialTheme.typography.bodySmall,
@@ -366,6 +407,7 @@ private fun CatalogPackageCard(
             } else if (isInstalled) {
                 OutlinedButton(
                     onClick = onDelete,
+                    shape = RoundedCornerShape(CutlineRadius.Pill),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                 ) {
                     Icon(
@@ -378,11 +420,14 @@ private fun CatalogPackageCard(
                         text = " Удалить",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.error,
+                        maxLines = 1,
+                        softWrap = false,
                     )
                 }
             } else {
                 FilledTonalButton(
                     onClick = onDownload,
+                    shape = RoundedCornerShape(CutlineRadius.Pill),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                 ) {
                     Icon(
@@ -390,7 +435,12 @@ private fun CatalogPackageCard(
                         contentDescription = null,
                         modifier = Modifier.size(16.dp),
                     )
-                    Text(" Скачать", style = MaterialTheme.typography.labelMedium)
+                    Text(
+                        text = " Скачать",
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
             }
         }
