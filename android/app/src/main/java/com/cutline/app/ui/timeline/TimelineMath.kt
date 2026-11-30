@@ -1,5 +1,7 @@
 package com.cutline.app.ui.timeline
 
+import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.roundToLong
 
 data class VisibleClipBounds(
@@ -7,6 +9,12 @@ data class VisibleClipBounds(
     val visRightPx: Float,
     val visWidthPx: Float,
     val isVisible: Boolean,
+)
+
+data class VisibleTileRange(
+    val totalTiles: Int,
+    val startTile: Int,
+    val endTile: Int,
 )
 
 /**
@@ -94,5 +102,38 @@ object TimelineMath {
         val maxFrame = (safeMax.toDouble() * safeFps / 1000.0).roundToLong()
         val targetFrame = (currentFrame + deltaFrames.toLong()).coerceIn(0L, maxFrame)
         return (targetFrame.toDouble() * 1000.0 / safeFps).roundToLong().coerceIn(0L, safeMax)
+    }
+
+    /**
+     * Computes safe visible filmstrip tile indices `[startTile..endTile]` bounded inside `[0..totalTiles-1]`.
+     * Prevents `coerceIn` empty-range crashes when scrolling near the trailing edge of a clip.
+     */
+    fun computeVisibleTileRange(
+        rawLeftPx: Float,
+        rawWidthPx: Float,
+        visLeftPx: Float,
+        visWidthPx: Float,
+        tileWidthPx: Float,
+    ): VisibleTileRange {
+        val safeTileW = if (tileWidthPx.isFinite() && tileWidthPx > 1f) tileWidthPx else 36f
+        val safeRawW = if (rawWidthPx.isFinite() && rawWidthPx > 0f) rawWidthPx else safeTileW
+        val safeVisW = if (visWidthPx.isFinite() && visWidthPx > 0f) visWidthPx else 0f
+        val safeRawL = if (rawLeftPx.isFinite()) rawLeftPx else 0f
+        val safeVisL = if (visLeftPx.isFinite()) visLeftPx else 0f
+
+        val totalTiles = ceil((safeRawW / safeTileW).toDouble()).toInt().coerceAtLeast(1)
+        val maxIdx = totalTiles - 1
+        val startTile = floor(((safeVisL - safeRawL) / safeTileW).coerceAtLeast(0f))
+            .toInt()
+            .coerceIn(0, maxIdx)
+        val endTile = floor(((safeVisL + safeVisW - safeRawL) / safeTileW).coerceAtLeast(0f))
+            .toInt()
+            .coerceIn(startTile, maxIdx)
+
+        return VisibleTileRange(
+            totalTiles = totalTiles,
+            startTile = startTile,
+            endTile = endTile,
+        )
     }
 }

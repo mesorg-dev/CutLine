@@ -1,5 +1,6 @@
 package com.cutline.app.ui.screens
 
+import android.content.ClipData
 import android.content.Intent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
@@ -21,6 +22,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
@@ -156,6 +158,23 @@ fun LogsSheet(
             ) {
                 FilledTonalButton(
                     onClick = {
+                        CutlineLogger.saveLogToDownloads(context, crashTab = selectedTab == 0)
+                            .onSuccess { savedName ->
+                                statusMessage = "Сохранено в Загрузки: $savedName"
+                            }
+                            .onFailure { err ->
+                                statusMessage = "Ошибка сохранения: ${err.message}"
+                            }
+                    },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Text(" В Загрузки", style = MaterialTheme.typography.labelMedium)
+                }
+
+                FilledTonalButton(
+                    onClick = {
                         runCatching {
                             clipboard.setText(AnnotatedString(activeContent))
                             statusMessage = "Скопировано в буфер обмена"
@@ -164,13 +183,19 @@ fun LogsSheet(
                             statusMessage = "Не удалось скопировать"
                         }
                     },
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                     modifier = Modifier.weight(1f),
                 ) {
                     Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                     Text(" Копировать", style = MaterialTheme.typography.labelMedium)
                 }
+            }
 
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
                 FilledTonalButton(
                     onClick = {
                         val file = CutlineLogger.createShareableLogFile(crashTab = selectedTab == 0)
@@ -186,8 +211,10 @@ fun LogsSheet(
                             )
                             val sendIntent = Intent(Intent.ACTION_SEND).apply {
                                 type = "text/plain"
+                                clipData = ClipData.newUri(context.contentResolver, file.name, uri)
                                 putExtra(Intent.EXTRA_STREAM, uri)
-                                putExtra(Intent.EXTRA_SUBJECT, "Cutline log (${file.name})")
+                                putExtra(Intent.EXTRA_TEXT, activeContent.take(64_000))
+                                putExtra(Intent.EXTRA_SUBJECT, file.name)
                                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                             }
                             context.startActivity(Intent.createChooser(sendIntent, "Поделиться логом"))
@@ -196,11 +223,11 @@ fun LogsSheet(
                             statusMessage = "Не удалось открыть меню отправки"
                         }
                     },
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                     modifier = Modifier.weight(1f),
                 ) {
                     Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Text(" .txt", style = MaterialTheme.typography.labelMedium)
+                    Text(" Поделиться (.txt)", style = MaterialTheme.typography.labelMedium)
                 }
 
                 OutlinedButton(

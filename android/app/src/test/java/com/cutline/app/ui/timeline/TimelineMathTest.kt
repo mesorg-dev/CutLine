@@ -87,4 +87,31 @@ class TimelineMathTest {
             assertEquals("Stepping back to start at $fps FPS should hit 0ms", 0L, t)
         }
     }
+
+    @Test
+    fun computeVisibleTileRangeNeverThrowsOnTrailingEdgePartialTile() {
+        // Reproduces real device crash: rawWidthPx=250f, tileWidthPx=100f, scrolled so rawLeftPx=-205f
+        val trailing = TimelineMath.computeVisibleTileRange(
+            rawLeftPx = -205f,
+            rawWidthPx = 250f,
+            visLeftPx = 0f,
+            visWidthPx = 45f,
+            tileWidthPx = 100f,
+        )
+        assertEquals(3, trailing.totalTiles)
+        assertEquals(2, trailing.startTile)
+        assertEquals(2, trailing.endTile)
+
+        // Tiny clip smaller than 1 tile scrolled slightly past left edge
+        val tiny = TimelineMath.computeVisibleTileRange(
+            rawLeftPx = -60f,
+            rawWidthPx = 80f,
+            visLeftPx = 0f,
+            visWidthPx = 20f,
+            tileWidthPx = 100f,
+        )
+        assertEquals(1, tiny.totalTiles)
+        assertEquals(0, tiny.startTile)
+        assertEquals(0, tiny.endTile)
+    }
 }

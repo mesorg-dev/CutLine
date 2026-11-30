@@ -981,9 +981,16 @@ private fun TimelineClipBody(
         }
     }
 
-    val totalTiles = ((rawWidthPx / tileWidthPx).toInt().coerceAtLeast(1))
-    val visStartTile = floor(((visLeftPx - rawLeftPx) / tileWidthPx).coerceAtLeast(0f)).toInt()
-    val visEndTile = ((visLeftPx + visWidthPx - rawLeftPx) / tileWidthPx).toInt().coerceIn(visStartTile, totalTiles - 1)
+    val tileRange = TimelineMath.computeVisibleTileRange(
+        rawLeftPx = rawLeftPx,
+        rawWidthPx = rawWidthPx,
+        visLeftPx = visLeftPx,
+        visWidthPx = visWidthPx,
+        tileWidthPx = tileWidthPx,
+    )
+    val totalTiles = tileRange.totalTiles
+    val visStartTile = tileRange.startTile
+    val visEndTile = tileRange.endTile
 
     val sourceSpanMs = (clip.sourceOutMs - clip.sourceInMs).toLong().coerceAtLeast(1L)
 

@@ -1,8 +1,11 @@
 package com.cutline.app.logging
 
+import android.content.ContentValues
 import android.content.Context
 import android.os.Build
+import android.os.Environment
 import android.os.StatFs
+import android.provider.MediaStore
 import android.util.Log
 import uniffi.cutline_ffi.coreVersion
 import java.io.File
@@ -261,6 +264,60 @@ object CutlineLogger {
                 outFile.writeText(content, Charsets.UTF_8)
                 outFile
             }.getOrNull()
+        }
+    }
+
+    fun saveLogToDownloads(context: Context, crashTab: Boolean): Result<String> {
+        val content = synchronized(lock) {
+            if (crashTab) {
+                readLatestCrash().ifBlank { "Краш-отчёт отсутствует.\n\n" + readSessionLog() }
+            } else {
+                readSessionLog().ifBlank { "Лог сессии пуст." }
+            }
+        }
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val fileName = if (crashTab) {
+            "cutline_crash_$stamp.txt"
+        } else {
+            "cutline_session_$stamp.txt"
+        }
+
+        return runCatching {
+            val appContext = context.applicationContext
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val resolver = appContext.contentResolver
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                    put(MediaStore.Downloads.MIME_TYPE, "text/plain")
+                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: error("MediaStore.Downloads вернул null")
+                try {
+                    resolver.openOutputStream(uri)?.use { out ->
+                        out.write(content.toByteArray(Charsets.UTF_8))
+                    } ?: error("Не удалось открыть поток записи")
+                    resolver.update(
+                        uri,
+                        ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) },
+                        null,
+                        null,
+                    )
+                    fileName
+                } catch (e: Throwable) {
+                    runCatching { resolver.delete(uri, null, null) }
+                    throw e
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                dir.mkdirs()
+                File(dir, fileName).writeText(content, Charsets.UTF_8)
+                fileName
+            }
+        }.onFailure { err ->
+            e("Logs", "Failed to save log to Downloads", err)
         }
     }
 
