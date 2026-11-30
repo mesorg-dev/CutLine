@@ -126,6 +126,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.cutline.app.data.ProjectRepository
 import com.cutline.app.effects.EffectsRepository
+import com.cutline.app.effects.toEvaluatorCurve
 import com.cutline.app.logging.CutlineLogger
 import com.cutline.app.media.ExportEngine
 import com.cutline.app.media.MediaImporter
@@ -136,6 +137,7 @@ import com.cutline.app.media.WorkAreaPrerenderer
 import com.cutline.app.playback.TimelinePlaybackController
 import com.cutline.app.ui.theme.CutlinePalette
 import com.cutline.app.ui.theme.CutlineRadius
+import com.cutline.app.ui.timeline.KeyframeEvaluator
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -143,6 +145,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.cutline_ffi.FfiBeatFocus
 import uniffi.cutline_ffi.FfiClipTransform
+import uniffi.cutline_ffi.FfiEasingCurve
 import uniffi.cutline_ffi.FfiEffectKind
 import uniffi.cutline_ffi.FfiException
 import uniffi.cutline_ffi.FfiMediaKind
@@ -217,6 +220,7 @@ fun EditorScreen(
     var transitionOpenedFromSeam by remember { mutableStateOf(false) }
     var returnToTransitionAfterStore by remember { mutableStateOf(false) }
     var showTransformSheet by remember { mutableStateOf(false) }
+    var curveEditorTarget by remember { mutableStateOf<CurveEditTarget?>(null) }
     var liveTransformOverride by remember { mutableStateOf<Pair<String, FfiClipTransform>?>(null) }
     var isDraggingPreviewTransform by remember { mutableStateOf(false) }
     var previewSnapGuideX by remember { mutableStateOf(false) }
@@ -245,6 +249,74 @@ fun EditorScreen(
         }
         if (saveAfter) {
             autosaveAsync()
+        }
+    }
+
+    fun evaluateTransformAtLocalMs(
+        clip: FfiTimelineClip,
+        baseTransform: FfiClipTransform,
+        localMs: Long,
+    ): FfiClipTransform {
+        if (clip.keyframes.isEmpty()) return baseTransform
+        val tracksByProp = clip.keyframes.associateBy { it.property }
+        fun eval(prop: String, fallback: Float): Float {
+            val pts = tracksByProp[prop]?.points ?: return fallback
+            if (pts.isEmpty()) return fallback
+            return KeyframeEvaluator.evaluateTrack(
+                points = pts.map { KeyframeEvaluator.Point(it.timeMs.toLong(), it.value, it.easing.toEvaluatorCurve()) },
+                localMs = localMs,
+                fallback = fallback,
+            )
+        }
+        return FfiClipTransform(
+            offsetX = eval(KeyframeEvaluator.PROP_OFFSET_X, baseTransform.offsetX),
+            offsetY = eval(KeyframeEvaluator.PROP_OFFSET_Y, baseTransform.offsetY),
+            scale = eval(KeyframeEvaluator.PROP_SCALE, baseTransform.scale),
+            rotationDeg = eval(KeyframeEvaluator.PROP_ROTATION, baseTransform.rotationDeg),
+            opacity = eval(KeyframeEvaluator.PROP_OPACITY, baseTransform.opacity),
+        )
+    }
+
+    fun upsertClipKeyframe(
+        clip: FfiTimelineClip,
+        property: String,
+        localMs: Long,
+        value: Float,
+        easing: FfiEasingCurve,
+        recordHistory: Boolean,
+    ) {
+        runCatching {
+            val safeMs = localMs.coerceIn(0L, clip.timelineDurationMs.toLong()).toULong()
+            session.upsertKeyframe(clip.id, property, safeMs, value, easing, recordHistory)
+            val updatedSnap = session.getSnapshot()
+            snapshot = updatedSnap
+            updatedSnap.tracks.asSequence().flatMap { it.clips.asSequence() }
+                .firstOrNull { it.id == clip.id }
+                ?.let { updatedClip ->
+                    playbackController.updateLiveClipKeyframes(updatedClip.id, updatedClip.keyframes)
+                }
+            if (recordHistory) {
+                autosaveAsync()
+            }
+        }.onFailure { err ->
+            CutlineLogger.logFfiError("EditorScreen", "upsertKeyframe", err)
+        }
+    }
+
+    fun deleteClipKeyframe(clip: FfiTimelineClip, property: String, localMs: Long) {
+        runCatching {
+            val safeMs = localMs.coerceIn(0L, clip.timelineDurationMs.toLong()).toULong()
+            session.deleteKeyframe(clip.id, property, safeMs)
+            val updatedSnap = session.getSnapshot()
+            snapshot = updatedSnap
+            updatedSnap.tracks.asSequence().flatMap { it.clips.asSequence() }
+                .firstOrNull { it.id == clip.id }
+                ?.let { updatedClip ->
+                    playbackController.updateLiveClipKeyframes(updatedClip.id, updatedClip.keyframes)
+                }
+            autosaveAsync()
+        }.onFailure { err ->
+            CutlineLogger.logFfiError("EditorScreen", "deleteKeyframe", err)
         }
     }
 
@@ -757,9 +829,13 @@ fun EditorScreen(
                 val currentGestureClip by rememberUpdatedState(gestureClip)
                 val currentGestureTransform by rememberUpdatedState(
                     gestureClip?.let { clip ->
-                        liveTransformOverride?.takeIf { it.first == clip.id }?.second ?: clip.transform
+                        val localMs = (playheadMs - clip.timelineStartMs.toLong())
+                            .coerceIn(0L, clip.timelineDurationMs.toLong())
+                        liveTransformOverride?.takeIf { it.first == clip.id }?.second
+                            ?: evaluateTransformAtLocalMs(clip, clip.transform, localMs)
                     },
                 )
+                val currentPlayheadMs by rememberUpdatedState(playheadMs)
 
                 Box(
                     contentAlignment = Alignment.Center,
@@ -837,6 +913,45 @@ fun EditorScreen(
                                         )
                                         liveTransformOverride = targetClip.id to updated
                                         playbackController.updateLiveClipTransform(targetClip.id, updated)
+                                        val gesturePlayhead = currentPlayheadMs
+                                        val gestureStart = targetClip.timelineStartMs.toLong()
+                                        val gestureEnd = gestureStart + targetClip.timelineDurationMs.toLong()
+                                        val gestureLocalMs = (gesturePlayhead - gestureStart)
+                                            .coerceIn(0L, targetClip.timelineDurationMs.toLong())
+                                        val insideClip = gesturePlayhead in gestureStart until gestureEnd
+                                        val keyTracks = targetClip.keyframes.associateBy { it.property }
+                                        val animatedPairs = if (insideClip) {
+                                            listOf(
+                                                KeyframeEvaluator.PROP_OFFSET_X to snappedX,
+                                                KeyframeEvaluator.PROP_OFFSET_Y to snappedY,
+                                                KeyframeEvaluator.PROP_SCALE to scaleVal,
+                                                KeyframeEvaluator.PROP_ROTATION to rotVal,
+                                            ).filter { (prop, _) -> keyTracks[prop]?.points?.isNotEmpty() == true }
+                                        } else {
+                                            emptyList()
+                                        }
+                                        if (animatedPairs.isNotEmpty()) {
+                                            animatedPairs.forEach { (prop, propVal) ->
+                                                val pts = keyTracks[prop]?.points.orEmpty()
+                                                val evalPts = pts.map {
+                                                    KeyframeEvaluator.Point(
+                                                        it.timeMs.toLong(),
+                                                        it.value,
+                                                        it.easing.toEvaluatorCurve(),
+                                                    )
+                                                }
+                                                val nearIdx = KeyframeEvaluator.findNearestPointIndex(evalPts, gestureLocalMs)
+                                                val easing = nearIdx?.let { pts[it].easing } ?: FfiEasingCurve.Linear
+                                                upsertClipKeyframe(
+                                                    clip = targetClip,
+                                                    property = prop,
+                                                    localMs = gestureLocalMs,
+                                                    value = propVal,
+                                                    easing = easing,
+                                                    recordHistory = false,
+                                                )
+                                            }
+                                        }
                                         runCatching {
                                             session.setClipTransform(targetClip.id, updated, false)
                                         }.onFailure {
@@ -1112,9 +1227,13 @@ fun EditorScreen(
                 ?.takeIf { it.first == activeTransformClip.id }
                 ?.second
                 ?: activeTransformClip.transform
+            val activeLocalMs = (playheadMs - activeTransformClip.timelineStartMs.toLong())
+                .coerceIn(0L, activeTransformClip.timelineDurationMs.toLong())
 
             TransformSheet(
+                clip = activeTransformClip,
                 transform = activeTransform,
+                localPlayheadMs = activeLocalMs,
                 isPlayheadInsideClip = isPlayheadInsideSelectedVideoClip,
                 onBeginDrag = {
                     playbackController.pause()
@@ -1131,6 +1250,27 @@ fun EditorScreen(
                 onFinishDrag = {
                     liveTransformOverride = null
                     refreshSnapshot(saveAfter = true)
+                },
+                onUpsertKeyframe = { property, localMs, value, easing, recordHistory ->
+                    upsertClipKeyframe(activeTransformClip, property, localMs, value, easing, recordHistory)
+                },
+                onDeleteKeyframe = { property, localMs ->
+                    deleteClipKeyframe(activeTransformClip, property, localMs)
+                },
+                onJumpToLocalMs = { jumpLocalMs ->
+                    playbackController.pause()
+                    val targetGlobalMs = (activeTransformClip.timelineStartMs.toLong() + jumpLocalMs)
+                        .coerceIn(0L, snapshot.totalDurationMs.toLong())
+                    playbackController.seekTo(targetGlobalMs)
+                },
+                onOpenCurveEditor = { property, label, keyframeIndex, currentEasing ->
+                    curveEditorTarget = CurveEditTarget(
+                        clipId = activeTransformClip.id,
+                        property = property,
+                        label = label,
+                        keyframeIndex = keyframeIndex,
+                        initialEasing = currentEasing,
+                    )
                 },
                 onResetAll = {
                     playbackController.pause()
@@ -1320,9 +1460,13 @@ fun EditorScreen(
     }
 
     if (showClipEffectsSheet && selectedClip != null && selectedClipIsVideo) {
+        val effectsLocalMs = (playheadMs - selectedClip.timelineStartMs.toLong())
+            .coerceIn(0L, selectedClip.timelineDurationMs.toLong())
         ClipEffectsSheet(
             clip = selectedClip,
             installedPackages = installedEffects,
+            localPlayheadMs = effectsLocalMs,
+            isPlayheadInsideClip = isPlayheadInsideSelectedVideoClip,
             onAddEffect = { effectId, defaults ->
                 runCatching {
                     session.addClipEffect(selectedClip.id, effectId, defaults)
@@ -1355,12 +1499,61 @@ fun EditorScreen(
             onFinishParamDrag = {
                 refreshSnapshot(saveAfter = true)
             },
+            onUpsertKeyframe = { property, localMs, value, easing, recordHistory ->
+                upsertClipKeyframe(selectedClip, property, localMs, value, easing, recordHistory)
+            },
+            onDeleteKeyframe = { property, localMs ->
+                deleteClipKeyframe(selectedClip, property, localMs)
+            },
+            onJumpToLocalMs = { jumpLocalMs ->
+                playbackController.pause()
+                val targetGlobalMs = (selectedClip.timelineStartMs.toLong() + jumpLocalMs)
+                    .coerceIn(0L, snapshot.totalDurationMs.toLong())
+                playbackController.seekTo(targetGlobalMs)
+            },
+            onOpenCurveEditor = { property, label, keyframeIndex, currentEasing ->
+                curveEditorTarget = CurveEditTarget(
+                    clipId = selectedClip.id,
+                    property = property,
+                    label = label,
+                    keyframeIndex = keyframeIndex,
+                    initialEasing = currentEasing,
+                )
+            },
             onOpenStore = {
                 showClipEffectsSheet = false
                 effectsStoreInitialTab = FfiEffectKind.EFFECT
                 showEffectsStoreSheet = true
             },
             onDismiss = { showClipEffectsSheet = false },
+        )
+    }
+
+    val activeCurveTarget = curveEditorTarget
+    if (activeCurveTarget != null) {
+        CurveEditorSheet(
+            propertyLabel = activeCurveTarget.label,
+            initialCurve = activeCurveTarget.initialEasing,
+            onSelectCurve = { nextCurve ->
+                runCatching {
+                    session.setKeyframeEasing(
+                        clipId = activeCurveTarget.clipId,
+                        property = activeCurveTarget.property,
+                        keyframeIndex = activeCurveTarget.keyframeIndex.toUInt(),
+                        easing = nextCurve,
+                    )
+                    val updatedSnap = session.getSnapshot()
+                    snapshot = updatedSnap
+                    updatedSnap.tracks.asSequence().flatMap { it.clips.asSequence() }
+                        .firstOrNull { it.id == activeCurveTarget.clipId }
+                        ?.let { updatedClip ->
+                            playbackController.updateLiveClipKeyframes(updatedClip.id, updatedClip.keyframes)
+                        }
+                    autosaveAsync()
+                    curveEditorTarget = null
+                }.onFailure { showError(it) }
+            },
+            onDismiss = { curveEditorTarget = null },
         )
     }
 
@@ -2046,6 +2239,14 @@ private fun SessionErrorScreen(
         }
     }
 }
+
+private data class CurveEditTarget(
+    val clipId: String,
+    val property: String,
+    val label: String,
+    val keyframeIndex: Int,
+    val initialEasing: FfiEasingCurve,
+)
 
 private fun formatTimecode(ms: Long, fps: UInt): String {
     val safeMs = ms.coerceAtLeast(0L)

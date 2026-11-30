@@ -20,8 +20,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ChevronLeft
+import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.RestartAlt
+import androidx.compose.material.icons.outlined.ShowChart
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -45,39 +48,90 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.cutline.app.effects.EffectChainBuilder
+import com.cutline.app.effects.toEvaluatorCurve
 import com.cutline.app.ui.theme.CutlinePalette
 import com.cutline.app.ui.theme.CutlineRadius
+import com.cutline.app.ui.timeline.KeyframeEvaluator
 import uniffi.cutline_ffi.FfiClipTransform
+import uniffi.cutline_ffi.FfiEasingCurve
+import uniffi.cutline_ffi.FfiKeyframe
+import uniffi.cutline_ffi.FfiKeyframeTrack
+import uniffi.cutline_ffi.FfiTimelineClip
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * Compact docked transform & opacity inspector that keeps the video preview above
- * completely unobscured and interactive for live drag/pinch/rotate gestures.
+ * Compact docked transform & opacity inspector supporting live keyframes,
+ * easing curve editing, and preview touch gestures without covering the video canvas.
  */
 @Composable
 fun TransformSheet(
+    clip: FfiTimelineClip,
     transform: FfiClipTransform,
+    localPlayheadMs: Long,
     isPlayheadInsideClip: Boolean,
     onBeginDrag: () -> Unit,
     onTransformChange: (FfiClipTransform) -> Unit,
     onFinishDrag: () -> Unit,
+    onUpsertKeyframe: (property: String, localMs: Long, value: Float, easing: FfiEasingCurve, recordHistory: Boolean) -> Unit,
+    onDeleteKeyframe: (property: String, localMs: Long) -> Unit,
+    onJumpToLocalMs: (Long) -> Unit,
+    onOpenCurveEditor: (property: String, label: String, keyframeIndex: Int, currentEasing: FfiEasingCurve) -> Unit,
     onResetAll: () -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var selectedTab by remember { mutableIntStateOf(0) }
     var dragStarted by remember { mutableStateOf(false) }
-    val isIdentity = EffectChainBuilder.isIdentityTransform(transform)
 
-    fun dispatchSliderChange(updated: FfiClipTransform) {
+    val tracksByProp = remember(clip.keyframes) {
+        clip.keyframes.associateBy { it.property }
+    }
+    val allKeyframeTimes = remember(clip.keyframes) {
+        clip.keyframes.flatMap { tr -> tr.points.map { it.timeMs.toLong() } }.distinct().sorted()
+    }
+
+    // Evaluate live keyframed values at localPlayheadMs when no gesture override is active
+    fun evalProp(prop: String, baseVal: Float): Float {
+        val pts = tracksByProp[prop]?.points ?: return baseVal
+        if (pts.isEmpty()) return baseVal
+        return KeyframeEvaluator.evaluateTrack(
+            points = pts.map { KeyframeEvaluator.Point(it.timeMs.toLong(), it.value, it.easing.toEvaluatorCurve()) },
+            localMs = localPlayheadMs,
+            fallback = baseVal,
+        )
+    }
+
+    val effectiveScale = evalProp(KeyframeEvaluator.PROP_SCALE, transform.scale).coerceIn(0.1f, 4f)
+    val effectiveRot = evalProp(KeyframeEvaluator.PROP_ROTATION, transform.rotationDeg).coerceIn(-180f, 180f)
+    val effectiveX = evalProp(KeyframeEvaluator.PROP_OFFSET_X, transform.offsetX).coerceIn(-1f, 1f)
+    val effectiveY = evalProp(KeyframeEvaluator.PROP_OFFSET_Y, transform.offsetY).coerceIn(-1f, 1f)
+    val effectiveOpacity = evalProp(KeyframeEvaluator.PROP_OPACITY, transform.opacity).coerceIn(0f, 1f)
+
+    val isIdentity = EffectChainBuilder.isIdentityTransform(transform) &&
+        clip.keyframes.none { it.property.startsWith("transform.") }
+
+    fun dispatchPropertyChange(
+        property: String,
+        newValue: Float,
+        updatedTransform: FfiClipTransform,
+    ) {
         if (!dragStarted) {
             dragStarted = true
             onBeginDrag()
         }
-        onTransformChange(updated)
+        val pts = tracksByProp[property]?.points.orEmpty()
+        if (pts.isNotEmpty() && isPlayheadInsideClip) {
+            val evalPts = pts.map { KeyframeEvaluator.Point(it.timeMs.toLong(), it.value, it.easing.toEvaluatorCurve()) }
+            val nearIdx = KeyframeEvaluator.findNearestPointIndex(evalPts, localPlayheadMs)
+            val easing = nearIdx?.let { pts[it].easing } ?: FfiEasingCurve.Linear
+            onUpsertKeyframe(property, localPlayheadMs, newValue, easing, false)
+        } else {
+            onTransformChange(updatedTransform)
+        }
     }
 
     fun dispatchSliderFinish() {
@@ -87,9 +141,33 @@ fun TransformSheet(
         }
     }
 
-    fun dispatchSingleReset(updated: FfiClipTransform) {
+    fun toggleKeyframe(property: String, currentValue: Float) {
+        if (!isPlayheadInsideClip) return
+        val pts = tracksByProp[property]?.points.orEmpty()
+        val evalPts = pts.map { KeyframeEvaluator.Point(it.timeMs.toLong(), it.value, it.easing.toEvaluatorCurve()) }
+        val nearIdx = KeyframeEvaluator.findNearestPointIndex(evalPts, localPlayheadMs)
+        if (nearIdx != null) {
+            onDeleteKeyframe(property, localPlayheadMs)
+        } else {
+            onUpsertKeyframe(property, localPlayheadMs, currentValue, FfiEasingCurve.EaseInOut, true)
+        }
+    }
+
+    fun openCurveFor(property: String, label: String) {
+        val pts = tracksByProp[property]?.points ?: return
+        val evalPts = pts.map { KeyframeEvaluator.Point(it.timeMs.toLong(), it.value, it.easing.toEvaluatorCurve()) }
+        val segIdx = KeyframeEvaluator.findSegmentStartIndex(evalPts, localPlayheadMs) ?: return
+        onOpenCurveEditor(property, label, segIdx, pts[segIdx].easing)
+    }
+
+    fun resetSingleProperty(property: String, defaultValue: Float, resetTransform: FfiClipTransform) {
         onBeginDrag()
-        onTransformChange(updated)
+        val pts = tracksByProp[property]?.points.orEmpty()
+        if (pts.isNotEmpty() && isPlayheadInsideClip) {
+            onUpsertKeyframe(property, localPlayheadMs, defaultValue, FfiEasingCurve.Linear, false)
+        } else {
+            onTransformChange(resetTransform)
+        }
         onFinishDrag()
     }
 
@@ -100,7 +178,7 @@ fun TransformSheet(
         modifier = modifier.fillMaxWidth(),
     ) {
         Column(
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
@@ -163,9 +241,18 @@ fun TransformSheet(
                 }
             }
 
+            if (allKeyframeTimes.isNotEmpty() || isPlayheadInsideClip) {
+                KeyframeJumpBar(
+                    allTimesMs = allKeyframeTimes,
+                    localPlayheadMs = localPlayheadMs,
+                    isPlayheadInsideClip = isPlayheadInsideClip,
+                    onJumpToLocalMs = onJumpToLocalMs,
+                )
+            }
+
             if (!isPlayheadInsideClip) {
                 Text(
-                    text = "Переместите курсор на этот клип, чтобы видеть изменения в превью.",
+                    text = "Переместите курсор на этот клип, чтобы видеть изменения и ставить ключи ◆.",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -194,71 +281,105 @@ fun TransformSheet(
             if (selectedTab == 0) {
                 TransformSliderRow(
                     label = "Масштаб",
-                    valueText = String.format(Locale.US, "%d%%", (transform.scale * 100f).roundToInt()),
-                    value = transform.scale.coerceIn(0.1f, 4.0f),
+                    valueText = String.format(Locale.US, "%d%%", (effectiveScale * 100f).roundToInt()),
+                    value = effectiveScale,
                     defaultValue = 1.0f,
                     valueRange = 0.1f..4.0f,
+                    track = tracksByProp[KeyframeEvaluator.PROP_SCALE],
+                    localPlayheadMs = localPlayheadMs,
+                    canKeyframe = isPlayheadInsideClip,
                     onValueChange = { next ->
-                        val q = (next * 100f).roundToInt() / 100f
-                        dispatchSliderChange(transform.copy(scale = q.coerceIn(0.1f, 4.0f)))
+                        val q = ((next * 100f).roundToInt() / 100f).coerceIn(0.1f, 4.0f)
+                        dispatchPropertyChange(KeyframeEvaluator.PROP_SCALE, q, transform.copy(scale = q))
                     },
                     onValueChangeFinished = ::dispatchSliderFinish,
-                    onReset = { dispatchSingleReset(transform.copy(scale = 1.0f)) },
+                    onReset = { resetSingleProperty(KeyframeEvaluator.PROP_SCALE, 1f, transform.copy(scale = 1f)) },
+                    onToggleKeyframe = { toggleKeyframe(KeyframeEvaluator.PROP_SCALE, effectiveScale) },
+                    onOpenCurve = { openCurveFor(KeyframeEvaluator.PROP_SCALE, "Масштаб") },
                 )
 
                 TransformSliderRow(
                     label = "Поворот",
-                    valueText = String.format(Locale.US, "%d°", transform.rotationDeg.roundToInt()),
-                    value = transform.rotationDeg.coerceIn(-180f, 180f),
+                    valueText = String.format(Locale.US, "%d°", effectiveRot.roundToInt()),
+                    value = effectiveRot,
                     defaultValue = 0.0f,
                     valueRange = -180f..180f,
+                    track = tracksByProp[KeyframeEvaluator.PROP_ROTATION],
+                    localPlayheadMs = localPlayheadMs,
+                    canKeyframe = isPlayheadInsideClip,
                     onValueChange = { next ->
-                        dispatchSliderChange(transform.copy(rotationDeg = next.roundToInt().toFloat()))
+                        val q = next.roundToInt().toFloat().coerceIn(-180f, 180f)
+                        dispatchPropertyChange(KeyframeEvaluator.PROP_ROTATION, q, transform.copy(rotationDeg = q))
                     },
                     onValueChangeFinished = ::dispatchSliderFinish,
-                    onReset = { dispatchSingleReset(transform.copy(rotationDeg = 0.0f)) },
+                    onReset = {
+                        resetSingleProperty(KeyframeEvaluator.PROP_ROTATION, 0f, transform.copy(rotationDeg = 0f))
+                    },
+                    onToggleKeyframe = { toggleKeyframe(KeyframeEvaluator.PROP_ROTATION, effectiveRot) },
+                    onOpenCurve = { openCurveFor(KeyframeEvaluator.PROP_ROTATION, "Поворот") },
                 )
 
                 TransformSliderRow(
                     label = "Позиция X",
-                    valueText = String.format(Locale.US, "%+d%%", (transform.offsetX * 100f).roundToInt()),
-                    value = transform.offsetX.coerceIn(-1f, 1f),
+                    valueText = String.format(Locale.US, "%+d%%", (effectiveX * 100f).roundToInt()),
+                    value = effectiveX,
                     defaultValue = 0.0f,
                     valueRange = -1f..1f,
+                    track = tracksByProp[KeyframeEvaluator.PROP_OFFSET_X],
+                    localPlayheadMs = localPlayheadMs,
+                    canKeyframe = isPlayheadInsideClip,
                     onValueChange = { next ->
-                        val q = (next * 100f).roundToInt() / 100f
-                        dispatchSliderChange(transform.copy(offsetX = q.coerceIn(-1f, 1f)))
+                        val q = ((next * 100f).roundToInt() / 100f).coerceIn(-1f, 1f)
+                        dispatchPropertyChange(KeyframeEvaluator.PROP_OFFSET_X, q, transform.copy(offsetX = q))
                     },
                     onValueChangeFinished = ::dispatchSliderFinish,
-                    onReset = { dispatchSingleReset(transform.copy(offsetX = 0.0f)) },
+                    onReset = {
+                        resetSingleProperty(KeyframeEvaluator.PROP_OFFSET_X, 0f, transform.copy(offsetX = 0f))
+                    },
+                    onToggleKeyframe = { toggleKeyframe(KeyframeEvaluator.PROP_OFFSET_X, effectiveX) },
+                    onOpenCurve = { openCurveFor(KeyframeEvaluator.PROP_OFFSET_X, "Позиция X") },
                 )
 
                 TransformSliderRow(
                     label = "Позиция Y",
-                    valueText = String.format(Locale.US, "%+d%%", (transform.offsetY * 100f).roundToInt()),
-                    value = transform.offsetY.coerceIn(-1f, 1f),
+                    valueText = String.format(Locale.US, "%+d%%", (effectiveY * 100f).roundToInt()),
+                    value = effectiveY,
                     defaultValue = 0.0f,
                     valueRange = -1f..1f,
+                    track = tracksByProp[KeyframeEvaluator.PROP_OFFSET_Y],
+                    localPlayheadMs = localPlayheadMs,
+                    canKeyframe = isPlayheadInsideClip,
                     onValueChange = { next ->
-                        val q = (next * 100f).roundToInt() / 100f
-                        dispatchSliderChange(transform.copy(offsetY = q.coerceIn(-1f, 1f)))
+                        val q = ((next * 100f).roundToInt() / 100f).coerceIn(-1f, 1f)
+                        dispatchPropertyChange(KeyframeEvaluator.PROP_OFFSET_Y, q, transform.copy(offsetY = q))
                     },
                     onValueChangeFinished = ::dispatchSliderFinish,
-                    onReset = { dispatchSingleReset(transform.copy(offsetY = 0.0f)) },
+                    onReset = {
+                        resetSingleProperty(KeyframeEvaluator.PROP_OFFSET_Y, 0f, transform.copy(offsetY = 0f))
+                    },
+                    onToggleKeyframe = { toggleKeyframe(KeyframeEvaluator.PROP_OFFSET_Y, effectiveY) },
+                    onOpenCurve = { openCurveFor(KeyframeEvaluator.PROP_OFFSET_Y, "Позиция Y") },
                 )
             } else {
                 TransformSliderRow(
                     label = "Прозрачность",
-                    valueText = String.format(Locale.US, "%d%%", (transform.opacity * 100f).roundToInt()),
-                    value = transform.opacity.coerceIn(0f, 1f),
+                    valueText = String.format(Locale.US, "%d%%", (effectiveOpacity * 100f).roundToInt()),
+                    value = effectiveOpacity,
                     defaultValue = 1.0f,
                     valueRange = 0f..1f,
+                    track = tracksByProp[KeyframeEvaluator.PROP_OPACITY],
+                    localPlayheadMs = localPlayheadMs,
+                    canKeyframe = isPlayheadInsideClip,
                     onValueChange = { next ->
-                        val q = (next * 100f).roundToInt() / 100f
-                        dispatchSliderChange(transform.copy(opacity = q.coerceIn(0f, 1f)))
+                        val q = ((next * 100f).roundToInt() / 100f).coerceIn(0f, 1f)
+                        dispatchPropertyChange(KeyframeEvaluator.PROP_OPACITY, q, transform.copy(opacity = q))
                     },
                     onValueChangeFinished = ::dispatchSliderFinish,
-                    onReset = { dispatchSingleReset(transform.copy(opacity = 1.0f)) },
+                    onReset = {
+                        resetSingleProperty(KeyframeEvaluator.PROP_OPACITY, 1f, transform.copy(opacity = 1f))
+                    },
+                    onToggleKeyframe = { toggleKeyframe(KeyframeEvaluator.PROP_OPACITY, effectiveOpacity) },
+                    onOpenCurve = { openCurveFor(KeyframeEvaluator.PROP_OPACITY, "Прозрачность") },
                 )
 
                 Row(
@@ -269,8 +390,14 @@ fun TransformSheet(
                 ) {
                     listOf(0.25f, 0.5f, 0.75f, 1.0f).forEach { preset ->
                         FilterChip(
-                            selected = abs(transform.opacity - preset) < 0.02f,
-                            onClick = { dispatchSingleReset(transform.copy(opacity = preset)) },
+                            selected = abs(effectiveOpacity - preset) < 0.02f,
+                            onClick = {
+                                resetSingleProperty(
+                                    KeyframeEvaluator.PROP_OPACITY,
+                                    preset,
+                                    transform.copy(opacity = preset),
+                                )
+                            },
                             label = {
                                 Text(
                                     text = "${(preset * 100).roundToInt()}%",
@@ -294,10 +421,27 @@ private fun TransformSliderRow(
     value: Float,
     defaultValue: Float,
     valueRange: ClosedFloatingPointRange<Float>,
+    track: FfiKeyframeTrack?,
+    localPlayheadMs: Long,
+    canKeyframe: Boolean,
     onValueChange: (Float) -> Unit,
     onValueChangeFinished: () -> Unit,
     onReset: () -> Unit,
+    onToggleKeyframe: () -> Unit,
+    onOpenCurve: () -> Unit,
 ) {
+    val evalPts = remember(track?.points) {
+        track?.points?.map {
+            KeyframeEvaluator.Point(it.timeMs.toLong(), it.value, it.easing.toEvaluatorCurve())
+        }.orEmpty()
+    }
+    val hasKeyframeHere = remember(evalPts, localPlayheadMs) {
+        KeyframeEvaluator.findNearestPointIndex(evalPts, localPlayheadMs) != null
+    }
+    val canOpenCurve = remember(evalPts, localPlayheadMs) {
+        KeyframeEvaluator.findSegmentStartIndex(evalPts, localPlayheadMs) != null
+    }
+
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -324,6 +468,14 @@ private fun TransformSliderRow(
                     maxLines = 1,
                     softWrap = false,
                 )
+                KeyframeInlineControls(
+                    hasKeyframeHere = hasKeyframeHere,
+                    hasAnyKeyframes = evalPts.isNotEmpty(),
+                    canKeyframe = canKeyframe,
+                    canOpenCurve = canOpenCurve,
+                    onToggleKeyframe = onToggleKeyframe,
+                    onOpenCurve = onOpenCurve,
+                )
                 if (abs(value - defaultValue) > 0.005f) {
                     IconButton(
                         onClick = onReset,
@@ -344,5 +496,128 @@ private fun TransformSliderRow(
             onValueChangeFinished = onValueChangeFinished,
             valueRange = valueRange,
         )
+    }
+}
+
+@Composable
+internal fun KeyframeJumpBar(
+    allTimesMs: List<Long>,
+    localPlayheadMs: Long,
+    isPlayheadInsideClip: Boolean,
+    onJumpToLocalMs: (Long) -> Unit,
+) {
+    val (prevMs, nextMs) = remember(allTimesMs, localPlayheadMs) {
+        KeyframeEvaluator.findPrevNextTimes(allTimesMs, localPlayheadMs)
+    }
+    Surface(
+        shape = RoundedCornerShape(CutlineRadius.Pill),
+        color = CutlinePalette.SurfaceCard,
+        border = BorderStroke(1.dp, CutlinePalette.BorderSubtle),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+        ) {
+            TextButton(
+                onClick = { prevMs?.let(onJumpToLocalMs) },
+                enabled = prevMs != null,
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+            ) {
+                Icon(Icons.Outlined.ChevronLeft, contentDescription = "Пред. ключ", modifier = Modifier.size(16.dp))
+                Text("◆", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+            }
+            Text(
+                text = if (isPlayheadInsideClip) {
+                    "Ключи: ${allTimesMs.size} · ${String.format(Locale.US, "%.2fс", localPlayheadMs / 1000f)}"
+                } else {
+                    "Ключи: ${allTimesMs.size}"
+                },
+                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false,
+            )
+            TextButton(
+                onClick = { nextMs?.let(onJumpToLocalMs) },
+                enabled = nextMs != null,
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+            ) {
+                Text("◆", style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+                Icon(Icons.Outlined.ChevronRight, contentDescription = "След. ключ", modifier = Modifier.size(16.dp))
+            }
+        }
+    }
+}
+
+@Composable
+internal fun KeyframeInlineControls(
+    hasKeyframeHere: Boolean,
+    hasAnyKeyframes: Boolean,
+    canKeyframe: Boolean,
+    canOpenCurve: Boolean,
+    onToggleKeyframe: () -> Unit,
+    onOpenCurve: () -> Unit,
+) {
+    if (canOpenCurve) {
+        Surface(
+            onClick = onOpenCurve,
+            shape = RoundedCornerShape(6.dp),
+            color = CutlinePalette.SurfaceRaised,
+            border = BorderStroke(1.dp, CutlinePalette.WorkAreaAccent.copy(alpha = 0.7f)),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.ShowChart,
+                    contentDescription = "График",
+                    tint = CutlinePalette.WorkAreaAccent,
+                    modifier = Modifier.size(12.dp),
+                )
+                Text(
+                    text = "График",
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                    color = CutlinePalette.WorkAreaAccent,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+        }
+    }
+
+    Surface(
+        onClick = { if (canKeyframe) onToggleKeyframe() },
+        shape = RoundedCornerShape(6.dp),
+        color = if (hasKeyframeHere) CutlinePalette.AccentPrimary else CutlinePalette.SurfaceRaised,
+        border = BorderStroke(
+            width = 1.dp,
+            color = when {
+                hasKeyframeHere -> CutlinePalette.AccentPrimary
+                hasAnyKeyframes -> CutlinePalette.WorkAreaAccent
+                else -> CutlinePalette.BorderSubtle
+            },
+        ),
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+        ) {
+            Text(
+                text = "◆",
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                color = when {
+                    hasKeyframeHere -> CutlinePalette.BgCanvas
+                    !canKeyframe -> CutlinePalette.TextMuted
+                    hasAnyKeyframes -> CutlinePalette.WorkAreaAccent
+                    else -> CutlinePalette.TextPrimary
+                },
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
     }
 }

@@ -46,10 +46,14 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.cutline.app.effects.InstalledEffectPackage
+import com.cutline.app.effects.toEvaluatorCurve
 import com.cutline.app.ui.theme.CutlineRadius
+import com.cutline.app.ui.timeline.KeyframeEvaluator
+import uniffi.cutline_ffi.FfiEasingCurve
 import uniffi.cutline_ffi.FfiEffectInstance
 import uniffi.cutline_ffi.FfiEffectKind
 import uniffi.cutline_ffi.FfiEffectParamSpec
+import uniffi.cutline_ffi.FfiKeyframeTrack
 import uniffi.cutline_ffi.FfiTimelineClip
 import java.util.Locale
 import kotlin.math.abs
@@ -60,12 +64,18 @@ import kotlin.math.roundToInt
 fun ClipEffectsSheet(
     clip: FfiTimelineClip,
     installedPackages: List<InstalledEffectPackage>,
+    localPlayheadMs: Long = 0L,
+    isPlayheadInsideClip: Boolean = false,
     onAddEffect: (effectId: String, defaultParams: Map<String, Float>) -> Unit,
     onToggleEffect: (instanceId: String) -> Unit,
     onRemoveEffect: (instanceId: String) -> Unit,
     onBeginParamDrag: () -> Unit,
     onChangeParam: (effectId: String, instanceId: String, key: String, value: Float, allParams: Map<String, Float>) -> Unit,
     onFinishParamDrag: () -> Unit,
+    onUpsertKeyframe: (property: String, localMs: Long, value: Float, easing: FfiEasingCurve, recordHistory: Boolean) -> Unit = { _, _, _, _, _ -> },
+    onDeleteKeyframe: (property: String, localMs: Long) -> Unit = { _, _ -> },
+    onJumpToLocalMs: (Long) -> Unit = {},
+    onOpenCurveEditor: (property: String, label: String, keyframeIndex: Int, currentEasing: FfiEasingCurve) -> Unit = { _, _, _, _ -> },
     onOpenStore: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -75,6 +85,12 @@ fun ClipEffectsSheet(
         installedPackages.filter { it.manifest.kind == FfiEffectKind.EFFECT }
     }
     var showAddPicker by remember { mutableStateOf(clip.effects.isEmpty()) }
+    val tracksByProp = remember(clip.keyframes) {
+        clip.keyframes.associateBy { it.property }
+    }
+    val allKeyframeTimes = remember(clip.keyframes) {
+        clip.keyframes.flatMap { tr -> tr.points.map { it.timeMs.toLong() } }.distinct().sorted()
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -215,6 +231,14 @@ fun ClipEffectsSheet(
                     )
                 }
             } else {
+                if (allKeyframeTimes.isNotEmpty() || isPlayheadInsideClip) {
+                    KeyframeJumpBar(
+                        allTimesMs = allKeyframeTimes,
+                        localPlayheadMs = localPlayheadMs,
+                        isPlayheadInsideClip = isPlayheadInsideClip,
+                        onJumpToLocalMs = onJumpToLocalMs,
+                    )
+                }
                 Column(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.fillMaxWidth(),
@@ -223,6 +247,9 @@ fun ClipEffectsSheet(
                         AppliedEffectCard(
                             instance = instance,
                             pkg = packagesById[instance.effectId],
+                            tracksByProp = tracksByProp,
+                            localPlayheadMs = localPlayheadMs,
+                            isPlayheadInsideClip = isPlayheadInsideClip,
                             onToggle = { onToggleEffect(instance.id) },
                             onRemove = { onRemoveEffect(instance.id) },
                             onBeginDrag = onBeginParamDrag,
@@ -230,6 +257,9 @@ fun ClipEffectsSheet(
                                 onChangeParam(instance.effectId, instance.id, key, value, updatedMap)
                             },
                             onFinishDrag = onFinishParamDrag,
+                            onUpsertKeyframe = onUpsertKeyframe,
+                            onDeleteKeyframe = onDeleteKeyframe,
+                            onOpenCurveEditor = onOpenCurveEditor,
                         )
                     }
                 }
@@ -242,11 +272,17 @@ fun ClipEffectsSheet(
 private fun AppliedEffectCard(
     instance: FfiEffectInstance,
     pkg: InstalledEffectPackage?,
+    tracksByProp: Map<String, FfiKeyframeTrack>,
+    localPlayheadMs: Long,
+    isPlayheadInsideClip: Boolean,
     onToggle: () -> Unit,
     onRemove: () -> Unit,
     onBeginDrag: () -> Unit,
     onParamChange: (key: String, value: Float, updatedMap: Map<String, Float>) -> Unit,
     onFinishDrag: () -> Unit,
+    onUpsertKeyframe: (property: String, localMs: Long, value: Float, easing: FfiEasingCurve, recordHistory: Boolean) -> Unit,
+    onDeleteKeyframe: (property: String, localMs: Long) -> Unit,
+    onOpenCurveEditor: (property: String, label: String, keyframeIndex: Int, currentEasing: FfiEasingCurve) -> Unit,
 ) {
     var dragStarted by remember(instance.id) { mutableStateOf(false) }
 
@@ -303,21 +339,73 @@ private fun AppliedEffectCard(
             if (pkg != null && pkg.manifest.params.isNotEmpty()) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 pkg.manifest.params.forEach { spec ->
-                    val currentValue = (instance.params[spec.key] ?: spec.defaultValue)
+                    val kfProperty = KeyframeEvaluator.effectParamKey(instance.id, spec.key)
+                    val track = tracksByProp[kfProperty]
+                    val baseValue = (instance.params[spec.key] ?: spec.defaultValue)
                         .coerceIn(spec.minValue, spec.maxValue)
+                    val evalPts = remember(track?.points) {
+                        track?.points?.map {
+                            KeyframeEvaluator.Point(it.timeMs.toLong(), it.value, it.easing.toEvaluatorCurve())
+                        }.orEmpty()
+                    }
+                    val currentValue = remember(evalPts, localPlayheadMs, baseValue) {
+                        if (evalPts.isEmpty()) {
+                            baseValue
+                        } else {
+                            KeyframeEvaluator.evaluateTrack(evalPts, localPlayheadMs, baseValue)
+                                .coerceIn(spec.minValue, spec.maxValue)
+                        }
+                    }
+                    val hasKeyframeHere = remember(evalPts, localPlayheadMs) {
+                        KeyframeEvaluator.findNearestPointIndex(evalPts, localPlayheadMs) != null
+                    }
+                    val segIdx = remember(evalPts, localPlayheadMs) {
+                        KeyframeEvaluator.findSegmentStartIndex(evalPts, localPlayheadMs)
+                    }
+
                     EffectParamSliderRow(
                         spec = spec,
                         value = currentValue,
                         enabled = instance.enabled,
+                        showKeyframeControls = true,
+                        canKeyframe = instance.enabled && isPlayheadInsideClip,
+                        hasKeyframeHere = hasKeyframeHere,
+                        hasAnyKeyframes = evalPts.isNotEmpty(),
+                        canOpenCurve = segIdx != null,
+                        onToggleKeyframe = {
+                            if (hasKeyframeHere) {
+                                onDeleteKeyframe(kfProperty, localPlayheadMs)
+                            } else {
+                                onUpsertKeyframe(
+                                    kfProperty,
+                                    localPlayheadMs,
+                                    currentValue,
+                                    FfiEasingCurve.EaseInOut,
+                                    true,
+                                )
+                            }
+                        },
+                        onOpenCurve = {
+                            val idx = segIdx ?: return@EffectParamSliderRow
+                            val easing = track?.points?.getOrNull(idx)?.easing ?: FfiEasingCurve.Linear
+                            onOpenCurveEditor(kfProperty, spec.label, idx, easing)
+                        },
                         onValueChange = { nextVal ->
                             if (!dragStarted) {
                                 dragStarted = true
                                 onBeginDrag()
                             }
-                            val updatedMap = instance.params.toMutableMap().apply {
-                                put(spec.key, nextVal)
+                            if (evalPts.isNotEmpty() && isPlayheadInsideClip) {
+                                val nearIdx = KeyframeEvaluator.findNearestPointIndex(evalPts, localPlayheadMs)
+                                val easing = nearIdx?.let { track?.points?.getOrNull(it)?.easing }
+                                    ?: FfiEasingCurve.Linear
+                                onUpsertKeyframe(kfProperty, localPlayheadMs, nextVal, easing, false)
+                            } else {
+                                val updatedMap = instance.params.toMutableMap().apply {
+                                    put(spec.key, nextVal)
+                                }
+                                onParamChange(spec.key, nextVal, updatedMap)
                             }
-                            onParamChange(spec.key, nextVal, updatedMap)
                         },
                         onValueChangeFinished = {
                             dragStarted = false
@@ -325,10 +413,20 @@ private fun AppliedEffectCard(
                         },
                         onReset = {
                             onBeginDrag()
-                            val updatedMap = instance.params.toMutableMap().apply {
-                                put(spec.key, spec.defaultValue)
+                            if (evalPts.isNotEmpty() && isPlayheadInsideClip) {
+                                onUpsertKeyframe(
+                                    kfProperty,
+                                    localPlayheadMs,
+                                    spec.defaultValue,
+                                    FfiEasingCurve.Linear,
+                                    false,
+                                )
+                            } else {
+                                val updatedMap = instance.params.toMutableMap().apply {
+                                    put(spec.key, spec.defaultValue)
+                                }
+                                onParamChange(spec.key, spec.defaultValue, updatedMap)
                             }
-                            onParamChange(spec.key, spec.defaultValue, updatedMap)
                             onFinishDrag()
                         },
                     )
@@ -343,6 +441,13 @@ internal fun EffectParamSliderRow(
     spec: FfiEffectParamSpec,
     value: Float,
     enabled: Boolean,
+    showKeyframeControls: Boolean = false,
+    canKeyframe: Boolean = false,
+    hasKeyframeHere: Boolean = false,
+    hasAnyKeyframes: Boolean = false,
+    canOpenCurve: Boolean = false,
+    onToggleKeyframe: () -> Unit = {},
+    onOpenCurve: () -> Unit = {},
     onValueChange: (Float) -> Unit,
     onValueChangeFinished: () -> Unit,
     onReset: () -> Unit,
@@ -377,6 +482,16 @@ internal fun EffectParamSliderRow(
                     maxLines = 1,
                     softWrap = false,
                 )
+                if (showKeyframeControls) {
+                    KeyframeInlineControls(
+                        hasKeyframeHere = hasKeyframeHere,
+                        hasAnyKeyframes = hasAnyKeyframes,
+                        canKeyframe = canKeyframe,
+                        canOpenCurve = canOpenCurve,
+                        onToggleKeyframe = onToggleKeyframe,
+                        onOpenCurve = onOpenCurve,
+                    )
+                }
                 if (abs(value - spec.defaultValue) > spec.step * 0.25f) {
                     IconButton(
                         onClick = onReset,

@@ -3,6 +3,10 @@ use std::collections::{BTreeMap, VecDeque};
 use uuid::Uuid;
 
 use crate::error::CoreError;
+use crate::keyframes::{
+    delete_track_point, evaluate_clip_state, upsert_track_point, EasingCurve, EvaluatedClipState,
+    KeyframeTrack,
+};
 use crate::models::{
     ClipSegment, ClipTransform, EffectInstance, MediaAsset, MediaKind, Project, ProxyConfig,
     TimelineClip, Track, TrackKind, TransitionRef, WorkArea, MAX_CLIP_SPEED, MAX_EDIT_CLIP_SPEED,
@@ -374,6 +378,7 @@ pub fn add_clip_to_track(
         transition_in: None,
         effects: Vec::new(),
         transform: ClipTransform::default(),
+        keyframes: Vec::new(),
     };
     let duration_ms = clip.timeline_duration_ms();
 
@@ -780,6 +785,94 @@ pub fn reset_clip_transform(project: &mut Project, clip_id: &str) -> Result<(), 
     Ok(())
 }
 
+/// Inserts or updates a keyframe on `clip_id` for `property` at `local_ms` (+/- 20ms merge window).
+pub fn upsert_keyframe(
+    project: &mut Project,
+    clip_id: &str,
+    property: &str,
+    local_ms: u64,
+    value: f32,
+    easing: EasingCurve,
+) -> Result<(), CoreError> {
+    let (track_idx, clip_idx) = find_clip_location(project, clip_id)?;
+    if project.tracks[track_idx].locked {
+        return Err(CoreError::TrackLocked(project.tracks[track_idx].id.clone()));
+    }
+    let clip = &mut project.tracks[track_idx].clips[clip_idx];
+    let clamped_ms = local_ms.min(clip.timeline_duration_ms());
+    upsert_track_point(&mut clip.keyframes, property, clamped_ms, value, easing)?;
+    project.meta.updated_at_ms = now_epoch_ms();
+    Ok(())
+}
+
+/// Deletes a keyframe near `local_ms` on `clip_id` for `property`.
+pub fn delete_keyframe(
+    project: &mut Project,
+    clip_id: &str,
+    property: &str,
+    local_ms: u64,
+) -> Result<bool, CoreError> {
+    let (track_idx, clip_idx) = find_clip_location(project, clip_id)?;
+    if project.tracks[track_idx].locked {
+        return Err(CoreError::TrackLocked(project.tracks[track_idx].id.clone()));
+    }
+    let clip = &mut project.tracks[track_idx].clips[clip_idx];
+    let removed = delete_track_point(&mut clip.keyframes, property, local_ms);
+    if removed {
+        project.meta.updated_at_ms = now_epoch_ms();
+    }
+    Ok(removed)
+}
+
+/// Updates the outgoing interpolation easing curve for a keyframe index on `property`.
+pub fn set_keyframe_easing(
+    project: &mut Project,
+    clip_id: &str,
+    property: &str,
+    keyframe_index: usize,
+    easing: EasingCurve,
+) -> Result<(), CoreError> {
+    let clean_easing = easing.try_sanitize().ok_or_else(|| CoreError::InvalidEffectParam {
+        key: "easing".to_string(),
+        reason: "easing control points must be finite".to_string(),
+    })?;
+    let (track_idx, clip_idx) = find_clip_location(project, clip_id)?;
+    if project.tracks[track_idx].locked {
+        return Err(CoreError::TrackLocked(project.tracks[track_idx].id.clone()));
+    }
+    let prop = property.trim();
+    let clip = &mut project.tracks[track_idx].clips[clip_idx];
+    let track = clip
+        .keyframes
+        .iter_mut()
+        .find(|t| t.property == prop)
+        .ok_or_else(|| CoreError::InvalidEffectParam {
+            key: prop.to_string(),
+            reason: "keyframe track not found".to_string(),
+        })?;
+    let pt = track
+        .points
+        .get_mut(keyframe_index)
+        .ok_or_else(|| CoreError::InvalidEffectParam {
+            key: prop.to_string(),
+            reason: format!("keyframe index {keyframe_index} out of bounds"),
+        })?;
+    pt.easing = clean_easing;
+    project.meta.updated_at_ms = now_epoch_ms();
+    Ok(())
+}
+
+/// Evaluates animated transform and effect parameter state on `clip_id` at `local_ms`.
+pub fn evaluate_clip_at(
+    project: &Project,
+    clip_id: &str,
+    local_ms: u64,
+) -> Result<EvaluatedClipState, CoreError> {
+    let (track_idx, clip_idx) = find_clip_location(project, clip_id)?;
+    let clip = &project.tracks[track_idx].clips[clip_idx];
+    Ok(evaluate_clip_state(clip, local_ms.min(clip.timeline_duration_ms())))
+}
+
 /// Removes any incoming transition from `clip_id`.
 pub fn clear_clip_transition_in(project: &mut Project, clip_id: &str) -> Result<(), CoreError> {
     let (track_idx, clip_idx) = find_clip_location(project, clip_id)?;
@@ -825,8 +918,42 @@ pub fn split_clip(
     let left_id = clip.id.clone();
     let right_id = Uuid::new_v4().to_string();
 
+    let mut left_keyframes = Vec::new();
+    let mut right_keyframes = Vec::new();
+    for track in &clip.keyframes {
+        let left_pts: Vec<_> = track
+            .points
+            .iter()
+            .filter(|p| p.time_ms <= offset_tl_ms)
+            .copied()
+            .collect();
+        if !left_pts.is_empty() {
+            left_keyframes.push(KeyframeTrack {
+                property: track.property.clone(),
+                points: left_pts,
+            });
+        }
+        let right_pts: Vec<_> = track
+            .points
+            .iter()
+            .filter(|p| p.time_ms >= offset_tl_ms)
+            .map(|p| crate::keyframes::Keyframe {
+                time_ms: p.time_ms - offset_tl_ms,
+                value: p.value,
+                easing: p.easing,
+            })
+            .collect();
+        if !right_pts.is_empty() {
+            right_keyframes.push(KeyframeTrack {
+                property: track.property.clone(),
+                points: right_pts,
+            });
+        }
+    }
+
     let mut left_clip = TimelineClip {
         source_out_ms: split_source_ms,
+        keyframes: left_keyframes,
         ..clip.clone()
     };
     let left_dur = left_clip.timeline_duration_ms();
@@ -843,6 +970,7 @@ pub fn split_clip(
         transition_in: None,
         effects: clip.effects,
         transform: clip.transform,
+        keyframes: right_keyframes,
     };
 
     let track = &mut project.tracks[track_idx];
@@ -896,6 +1024,7 @@ pub fn duplicate_clip(project: &mut Project, clip_id: &str) -> Result<String, Co
         transition_in: None,
         effects: original.effects,
         transform: original.transform,
+        keyframes: original.keyframes,
     };
 
     track.clips.push(duplicate);

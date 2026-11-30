@@ -99,6 +99,7 @@ class CompositionBuilderTest {
         transitionIn = null,
         effects = emptyList(),
         transform = FfiClipTransform(0f, 0f, 1f, 0f, 1f),
+        keyframes = emptyList(),
     )
 
     @Test

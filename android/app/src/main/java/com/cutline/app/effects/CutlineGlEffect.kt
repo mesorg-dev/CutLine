@@ -13,20 +13,51 @@ import androidx.media3.effect.BaseGlShaderProgram
 import androidx.media3.effect.GlEffect
 import androidx.media3.effect.GlShaderProgram
 import com.cutline.app.logging.CutlineLogger
+import com.cutline.app.ui.timeline.KeyframeEvaluator
 import uniffi.cutline_ffi.FfiClipTransform
+import uniffi.cutline_ffi.FfiEasingCurve
 import uniffi.cutline_ffi.FfiEffectManifest
+import uniffi.cutline_ffi.FfiEffectParamSpec
+import uniffi.cutline_ffi.FfiKeyframeTrack
 import uniffi.cutline_ffi.FfiTimelineClip
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 
+fun FfiEasingCurve.toEvaluatorCurve(): KeyframeEvaluator.Curve = when (this) {
+    FfiEasingCurve.Linear -> KeyframeEvaluator.Curve.Linear
+    FfiEasingCurve.EaseIn -> KeyframeEvaluator.Curve.EaseIn
+    FfiEasingCurve.EaseOut -> KeyframeEvaluator.Curve.EaseOut
+    FfiEasingCurve.EaseInOut -> KeyframeEvaluator.Curve.EaseInOut
+    FfiEasingCurve.EaseOutExpo -> KeyframeEvaluator.Curve.EaseOutExpo
+    FfiEasingCurve.EaseInExpo -> KeyframeEvaluator.Curve.EaseInExpo
+    FfiEasingCurve.Overshoot -> KeyframeEvaluator.Curve.Overshoot
+    is FfiEasingCurve.CubicBezier -> KeyframeEvaluator.Curve.CubicBezier(x1, y1, x2, y2)
+}
+
+fun List<FfiKeyframeTrack>.toKeyframePointMap(): Map<String, List<KeyframeEvaluator.Point>> =
+    associate { tr ->
+        tr.property to tr.points.map { p ->
+            KeyframeEvaluator.Point(
+                timeMs = p.timeMs.toLong(),
+                value = p.value,
+                curve = p.easing.toEvaluatorCurve(),
+            )
+        }
+    }
+
 /**
  * Built-in Media3 [GlEffect] applying spatial transform (`offsetX`, `offsetY`, `scale`,
- * `rotationDeg`) and `opacity` with aspect-ratio compensation and clean black/transparent borders.
+ * `rotationDeg`) and `opacity` with keyframe interpolation, aspect-ratio compensation, and clean black/transparent borders.
  */
 @OptIn(UnstableApi::class)
 class TransformOpacityGlEffect(
     private val clipId: String,
     private val transformRef: AtomicReference<FfiClipTransform>,
+    private val keyframesRef: AtomicReference<Map<String, List<KeyframeEvaluator.Point>>> =
+        AtomicReference(emptyMap()),
+    private val clipSpeed: Float = 1f,
+    private val clipDurationTimelineMs: Long = 1L,
+    private val segmentSourceOffsetMs: Long = 0L,
 ) : GlEffect {
 
     override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram {
@@ -34,6 +65,10 @@ class TransformOpacityGlEffect(
             useHdr = useHdr,
             clipId = clipId,
             transformRef = transformRef,
+            keyframesRef = keyframesRef,
+            clipSpeed = clipSpeed,
+            clipDurationTimelineMs = clipDurationTimelineMs,
+            segmentSourceOffsetMs = segmentSourceOffsetMs,
         )
     }
 
@@ -45,6 +80,10 @@ private class TransformOpacityShaderProgram(
     useHdr: Boolean,
     private val clipId: String,
     private val transformRef: AtomicReference<FfiClipTransform>,
+    private val keyframesRef: AtomicReference<Map<String, List<KeyframeEvaluator.Point>>>,
+    private val clipSpeed: Float,
+    private val clipDurationTimelineMs: Long,
+    private val segmentSourceOffsetMs: Long,
 ) : BaseGlShaderProgram(useHdr, 1) {
 
     private var program: GlProgram? = null
@@ -78,7 +117,35 @@ private class TransformOpacityShaderProgram(
     }
 
     override fun drawFrame(inputTexId: Int, presentationTimeUs: Long) {
-        val xform = transformRef.get()
+        val base = transformRef.get()
+        val kfMap = keyframesRef.get()
+        val xform = if (kfMap.isEmpty()) {
+            base
+        } else {
+            val localMs = KeyframeEvaluator.computeLocalTimelineMs(
+                presentationTimeUs = presentationTimeUs,
+                segmentSourceOffsetMs = segmentSourceOffsetMs,
+                speed = clipSpeed,
+                maxClipDurationMs = clipDurationTimelineMs,
+            )
+            FfiClipTransform(
+                offsetX = kfMap[KeyframeEvaluator.PROP_OFFSET_X]
+                    ?.let { KeyframeEvaluator.evaluateTrack(it, localMs, base.offsetX) }
+                    ?: base.offsetX,
+                offsetY = kfMap[KeyframeEvaluator.PROP_OFFSET_Y]
+                    ?.let { KeyframeEvaluator.evaluateTrack(it, localMs, base.offsetY) }
+                    ?: base.offsetY,
+                scale = kfMap[KeyframeEvaluator.PROP_SCALE]
+                    ?.let { KeyframeEvaluator.evaluateTrack(it, localMs, base.scale) }
+                    ?: base.scale,
+                rotationDeg = kfMap[KeyframeEvaluator.PROP_ROTATION]
+                    ?.let { KeyframeEvaluator.evaluateTrack(it, localMs, base.rotationDeg) }
+                    ?: base.rotationDeg,
+                opacity = kfMap[KeyframeEvaluator.PROP_OPACITY]
+                    ?.let { KeyframeEvaluator.evaluateTrack(it, localMs, base.opacity) }
+                    ?: base.opacity,
+            )
+        }
         val isIdentity = EffectChainBuilder.isIdentityTransform(xform)
         val activeProgram = if (!isIdentity) program ?: passthroughProgram else passthroughProgram
         if (activeProgram == null) return
@@ -203,6 +270,12 @@ class CutlineGlEffect(
     private val transitionWindowStartSec: Float = 0f,
     private val transitionDurationSec: Float = 0f,
     private val isOutgoingTransition: Boolean = false,
+    private val instanceId: String = "",
+    private val manifestParams: List<FfiEffectParamSpec> = emptyList(),
+    private val keyframesRef: AtomicReference<Map<String, List<KeyframeEvaluator.Point>>>? = null,
+    private val clipSpeed: Float = 1f,
+    private val clipDurationTimelineMs: Long = 1L,
+    private val segmentSourceOffsetMs: Long = 0L,
 ) : GlEffect {
 
     override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram {
@@ -216,6 +289,12 @@ class CutlineGlEffect(
             transitionWindowStartSec = transitionWindowStartSec.coerceAtLeast(0f),
             transitionDurationSec = transitionDurationSec.coerceAtLeast(0.01f),
             isOutgoingTransition = isOutgoingTransition,
+            instanceId = instanceId,
+            manifestParams = manifestParams,
+            keyframesRef = keyframesRef,
+            clipSpeed = clipSpeed,
+            clipDurationTimelineMs = clipDurationTimelineMs,
+            segmentSourceOffsetMs = segmentSourceOffsetMs,
         )
     }
 
@@ -233,6 +312,12 @@ private class CutlineGlShaderProgram(
     private val transitionWindowStartSec: Float,
     private val transitionDurationSec: Float,
     private val isOutgoingTransition: Boolean,
+    private val instanceId: String,
+    private val manifestParams: List<FfiEffectParamSpec>,
+    private val keyframesRef: AtomicReference<Map<String, List<KeyframeEvaluator.Point>>>?,
+    private val clipSpeed: Float,
+    private val clipDurationTimelineMs: Long,
+    private val segmentSourceOffsetMs: Long,
 ) : BaseGlShaderProgram(useHdr, 1) {
 
     private var mainProgram: GlProgram? = null
@@ -292,7 +377,18 @@ private class CutlineGlShaderProgram(
                 } else {
                     (tSec / clipDurationSec).coerceIn(0f, 1f)
                 }
-                val params = paramsRef.get()
+                val baseParams = paramsRef.get()
+                val kfMap = if (!isTransition) keyframesRef?.get() else null
+                val localMs = if (!kfMap.isNullOrEmpty() && manifestParams.isNotEmpty() && instanceId.isNotEmpty()) {
+                    KeyframeEvaluator.computeLocalTimelineMs(
+                        presentationTimeUs = presentationTimeUs,
+                        segmentSourceOffsetMs = segmentSourceOffsetMs,
+                        speed = clipSpeed,
+                        maxClipDurationMs = clipDurationTimelineMs,
+                    )
+                } else {
+                    0L
+                }
                 customProgram.setFloatsUniformIfPresent("uTimeSec", floatArrayOf(tSec))
                 customProgram.setFloatsUniformIfPresent("uDurationSec", floatArrayOf(clipDurationSec))
                 customProgram.setFloatsUniformIfPresent("uProgress", floatArrayOf(progress))
@@ -305,8 +401,20 @@ private class CutlineGlShaderProgram(
                     floatArrayOf(currentWidth.toFloat(), currentHeight.toFloat()),
                 )
                 for (idx in 0 until MAX_PARAMS) {
-                    val v = params.getOrElse(idx) { 0f }
-                    val safeV = if (v.isFinite()) v else 0f
+                    val baseV = baseParams.getOrElse(idx) { 0f }
+                    val spec = manifestParams.getOrNull(idx)
+                    val animatedV = if (!kfMap.isNullOrEmpty() && spec != null && instanceId.isNotEmpty()) {
+                        val pts = kfMap[KeyframeEvaluator.effectParamKey(instanceId, spec.key)]
+                        if (!pts.isNullOrEmpty()) {
+                            KeyframeEvaluator.evaluateTrack(pts, localMs, baseV)
+                                .coerceIn(spec.minValue, spec.maxValue)
+                        } else {
+                            baseV
+                        }
+                    } else {
+                        baseV
+                    }
+                    val safeV = if (animatedV.isFinite()) animatedV else 0f
                     customProgram.setFloatsUniformIfPresent("uParam$idx", floatArrayOf(safeV))
                 }
             }
@@ -377,24 +485,33 @@ object EffectChainBuilder {
         installedPackages: Map<String, InstalledEffectPackage>,
         liveParamsOverride: Map<String, AtomicReference<FloatArray>> = emptyMap(),
         liveTransformOverride: Map<String, AtomicReference<FfiClipTransform>> = emptyMap(),
+        liveKeyframesOverride: Map<String, AtomicReference<Map<String, List<KeyframeEvaluator.Point>>>> = emptyMap(),
         segmentSourceOffsetMs: Long = 0L,
         segmentSourceDurationMs: Long? = null,
     ): List<Effect> {
         val effects = mutableListOf<Effect>()
         val rawSpeed = clip.speed
         val speed = if (rawSpeed.isFinite()) rawSpeed.coerceIn(0.25f, 4.0f) else 1.0f
+        val clipDurationTimelineMs = clip.timelineDurationMs.toLong().coerceAtLeast(1L)
         val fullClipSourceSpanMs = (clip.sourceOutMs.toLong() - clip.sourceInMs.toLong()).coerceAtLeast(1L)
         val segSpanMs = (segmentSourceDurationMs ?: fullClipSourceSpanMs).coerceAtLeast(1L)
         val clipDurationSec = segSpanMs / 1000f
+        val kfRef = liveKeyframesOverride[clip.id]
+            ?: AtomicReference(clip.keyframes.toKeyframePointMap())
 
-        // 0. Built-in spatial transform & opacity first in the video chain when non-identity
+        // 0. Built-in spatial transform & opacity first in the video chain when non-identity or keyframed
         val liveXformRef = liveTransformOverride[clip.id]
         val activeTransform = liveXformRef?.get() ?: clip.transform
-        if (!isIdentityTransform(activeTransform)) {
+        val hasTransformKeyframes = kfRef.get().keys.any { it.startsWith("transform.") }
+        if (!isIdentityTransform(activeTransform) || hasTransformKeyframes) {
             effects.add(
                 TransformOpacityGlEffect(
                     clipId = clip.id,
                     transformRef = liveXformRef ?: AtomicReference(clip.transform),
+                    keyframesRef = kfRef,
+                    clipSpeed = speed,
+                    clipDurationTimelineMs = clipDurationTimelineMs,
+                    segmentSourceOffsetMs = segmentSourceOffsetMs,
                 ),
             )
         }
@@ -437,6 +554,12 @@ object EffectChainBuilder {
                     paramsRef = paramsRef,
                     clipDurationSec = clipDurationSec,
                     isTransition = false,
+                    instanceId = inst.id,
+                    manifestParams = pkg.manifest.params,
+                    keyframesRef = kfRef,
+                    clipSpeed = speed,
+                    clipDurationTimelineMs = clipDurationTimelineMs,
+                    segmentSourceOffsetMs = segmentSourceOffsetMs,
                 ),
             )
         }
@@ -493,8 +616,12 @@ object EffectChainBuilder {
         nextClipOnTrack: FfiTimelineClip?,
         installedPackageVersions: Map<String, String>,
         hasLiveTransform: Boolean = false,
+        hasLiveTransformKeyframes: Boolean = false,
     ): String {
-        val hasTransform = hasLiveTransform || !isIdentityTransform(clip.transform)
+        val hasTransform = hasLiveTransform ||
+            hasLiveTransformKeyframes ||
+            !isIdentityTransform(clip.transform) ||
+            clip.keyframes.any { it.property.startsWith("transform.") }
         val fxSig = clip.effects.joinToString(",") { inst ->
             val ver = installedPackageVersions[inst.effectId] ?: "missing"
             "${inst.id}:${inst.effectId}:${inst.enabled}:$ver"

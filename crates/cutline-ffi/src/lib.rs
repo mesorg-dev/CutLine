@@ -9,8 +9,9 @@ use cutline_core::{
     add_segment_to_timeline as core_add_segment_to_timeline, add_track as core_add_track,
     clear_clip_transition_in as core_clear_clip_transition_in,
     clear_work_area as core_clear_work_area, core_version as core_crate_version, create_project,
-    delete_clip as core_delete_clip, delete_segment as core_delete_segment,
-    delete_track as core_delete_track, deserialize_project, duplicate_clip as core_duplicate_clip,
+    delete_clip as core_delete_clip, delete_keyframe as core_delete_keyframe,
+    delete_segment as core_delete_segment, delete_track as core_delete_track, deserialize_project,
+    duplicate_clip as core_duplicate_clip, evaluate_clip_at as core_evaluate_clip_at,
     move_clip as core_move_clip, parse_catalog_index, parse_effect_manifest,
     recommended_bitrate_kbps, remove_clip_effect as core_remove_clip_effect,
     reset_clip_transform as core_reset_clip_transform, serialize_project,
@@ -18,15 +19,17 @@ use cutline_core::{
     set_asset_waveform_peaks as core_set_waveform,
     set_clip_effect_param as core_set_clip_effect_param, set_clip_speed as core_set_clip_speed,
     set_clip_transform as core_set_clip_transform,
-    set_clip_transition_in as core_set_clip_transition_in, set_work_area as core_set_work_area,
+    set_clip_transition_in as core_set_clip_transition_in,
+    set_keyframe_easing as core_set_keyframe_easing, set_work_area as core_set_work_area,
     split_clip as core_split_clip, toggle_clip_effect as core_toggle_clip_effect,
     toggle_track_mute as core_toggle_track_mute, total_timeline_duration_ms,
-    trim_clip as core_trim_clip, update_proxy_config as core_update_proxy_config, BitrateMode,
-    CatalogEntry, CatalogIndex, ClipSegment, ClipTransform, CoreError, EditFeedback,
-    EffectInstance, EffectKind, EffectManifest, EffectParamSpec, ExportConfig, ExportFormat,
-    MediaAsset, MediaKind, Project, ProjectHistory, ProxyConfig, ProxyQuality, ProxyResolution,
-    Resolution, ResolutionPresetSpec, TimelineClip, Track, TrackKind, TransitionRef, TrimEdge,
-    VideoCodec, WorkArea,
+    trim_clip as core_trim_clip, update_proxy_config as core_update_proxy_config,
+    upsert_keyframe as core_upsert_keyframe, BitrateMode, CatalogEntry, CatalogIndex, ClipSegment,
+    ClipTransform, CoreError, EasingCurve, EditFeedback, EffectInstance, EffectKind,
+    EffectManifest, EffectParamSpec, EvaluatedClipState, ExportConfig, ExportFormat, Keyframe,
+    KeyframeTrack, MediaAsset, MediaKind, Project, ProjectHistory, ProxyConfig, ProxyQuality,
+    ProxyResolution, Resolution, ResolutionPresetSpec, TimelineClip, Track, TrackKind,
+    TransitionRef, TrimEdge, VideoCodec, WorkArea,
 };
 
 uniffi::setup_scaffolding!();
@@ -619,6 +622,95 @@ impl From<FfiClipTransform> for ClipTransform {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Enum)]
+pub enum FfiEasingCurve {
+    Linear,
+    EaseIn,
+    EaseOut,
+    EaseInOut,
+    EaseOutExpo,
+    EaseInExpo,
+    Overshoot,
+    CubicBezier { x1: f32, y1: f32, x2: f32, y2: f32 },
+}
+
+impl From<EasingCurve> for FfiEasingCurve {
+    fn from(value: EasingCurve) -> Self {
+        match value {
+            EasingCurve::Linear => Self::Linear,
+            EasingCurve::EaseIn => Self::EaseIn,
+            EasingCurve::EaseOut => Self::EaseOut,
+            EasingCurve::EaseInOut => Self::EaseInOut,
+            EasingCurve::EaseOutExpo => Self::EaseOutExpo,
+            EasingCurve::EaseInExpo => Self::EaseInExpo,
+            EasingCurve::Overshoot => Self::Overshoot,
+            EasingCurve::CubicBezier { x1, y1, x2, y2 } => Self::CubicBezier { x1, y1, x2, y2 },
+        }
+    }
+}
+
+impl From<FfiEasingCurve> for EasingCurve {
+    fn from(value: FfiEasingCurve) -> Self {
+        match value {
+            FfiEasingCurve::Linear => Self::Linear,
+            FfiEasingCurve::EaseIn => Self::EaseIn,
+            FfiEasingCurve::EaseOut => Self::EaseOut,
+            FfiEasingCurve::EaseInOut => Self::EaseInOut,
+            FfiEasingCurve::EaseOutExpo => Self::EaseOutExpo,
+            FfiEasingCurve::EaseInExpo => Self::EaseInExpo,
+            FfiEasingCurve::Overshoot => Self::Overshoot,
+            FfiEasingCurve::CubicBezier { x1, y1, x2, y2 } => Self::CubicBezier { x1, y1, x2, y2 },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct FfiKeyframe {
+    pub time_ms: u64,
+    pub value: f32,
+    pub easing: FfiEasingCurve,
+}
+
+impl From<&Keyframe> for FfiKeyframe {
+    fn from(value: &Keyframe) -> Self {
+        Self {
+            time_ms: value.time_ms,
+            value: value.value,
+            easing: value.easing.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiKeyframeTrack {
+    pub property: String,
+    pub points: Vec<FfiKeyframe>,
+}
+
+impl From<&KeyframeTrack> for FfiKeyframeTrack {
+    fn from(value: &KeyframeTrack) -> Self {
+        Self {
+            property: value.property.clone(),
+            points: value.points.iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct FfiEvaluatedClipState {
+    pub transform: FfiClipTransform,
+    pub effect_params: HashMap<String, f32>,
+}
+
+impl From<EvaluatedClipState> for FfiEvaluatedClipState {
+    fn from(value: EvaluatedClipState) -> Self {
+        Self {
+            transform: value.transform.into(),
+            effect_params: value.effect_params.into_iter().collect(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct FfiTimelineClip {
     pub id: String,
@@ -631,6 +723,7 @@ pub struct FfiTimelineClip {
     pub transition_in: Option<FfiTransitionRef>,
     pub effects: Vec<FfiEffectInstance>,
     pub transform: FfiClipTransform,
+    pub keyframes: Vec<FfiKeyframeTrack>,
 }
 
 impl From<&TimelineClip> for FfiTimelineClip {
@@ -646,6 +739,7 @@ impl From<&TimelineClip> for FfiTimelineClip {
             transition_in: clip.transition_in.as_ref().map(Into::into),
             effects: clip.effects.iter().map(Into::into).collect(),
             transform: clip.transform.into(),
+            keyframes: clip.keyframes.iter().map(Into::into).collect(),
         }
     }
 }
@@ -1401,6 +1495,88 @@ impl EditorSession {
         Ok(())
     }
 
+    /// Inserts or updates a keyframe on `clip_id` for `property` at `local_ms` (+/- 20ms merge).
+    pub fn upsert_keyframe(
+        &self,
+        clip_id: String,
+        property: String,
+        local_ms: u64,
+        value: f32,
+        easing: FfiEasingCurve,
+        record_history: bool,
+    ) -> Result<(), FfiError> {
+        let mut guard = self.lock_inner();
+        let snapshot = if record_history {
+            Some(guard.project.clone())
+        } else {
+            None
+        };
+        core_upsert_keyframe(
+            &mut guard.project,
+            &clip_id,
+            &property,
+            local_ms,
+            value,
+            easing.into(),
+        )?;
+        if let Some(before) = snapshot {
+            guard.history.push_snapshot(before);
+        } else {
+            guard.history.ensure_gesture_committed();
+        }
+        guard.timeline_revision = guard.timeline_revision.saturating_add(1);
+        Ok(())
+    }
+
+    /// Deletes a keyframe near `local_ms` on `clip_id` for `property`.
+    pub fn delete_keyframe(
+        &self,
+        clip_id: String,
+        property: String,
+        local_ms: u64,
+    ) -> Result<bool, FfiError> {
+        let mut guard = self.lock_inner();
+        let snapshot = guard.project.clone();
+        let removed = core_delete_keyframe(&mut guard.project, &clip_id, &property, local_ms)?;
+        if removed {
+            guard.history.push_snapshot(snapshot);
+            guard.timeline_revision = guard.timeline_revision.saturating_add(1);
+        }
+        Ok(removed)
+    }
+
+    /// Updates the outgoing interpolation easing curve for a keyframe index on `property`.
+    pub fn set_keyframe_easing(
+        &self,
+        clip_id: String,
+        property: String,
+        keyframe_index: u32,
+        easing: FfiEasingCurve,
+    ) -> Result<(), FfiError> {
+        let mut guard = self.lock_inner();
+        let snapshot = guard.project.clone();
+        core_set_keyframe_easing(
+            &mut guard.project,
+            &clip_id,
+            &property,
+            keyframe_index as usize,
+            easing.into(),
+        )?;
+        guard.history.push_snapshot(snapshot);
+        guard.timeline_revision = guard.timeline_revision.saturating_add(1);
+        Ok(())
+    }
+
+    /// Evaluates animated transform and effect parameter state on `clip_id` at `local_ms`.
+    pub fn evaluate_clip_at(
+        &self,
+        clip_id: String,
+        local_ms: u64,
+    ) -> Result<FfiEvaluatedClipState, FfiError> {
+        let guard = self.lock_inner();
+        Ok(core_evaluate_clip_at(&guard.project, &clip_id, local_ms)?.into())
+    }
+
     /// Undoes the last timeline mutation.
     pub fn undo(&self) -> bool {
         let mut guard = self.lock_inner();
@@ -1636,6 +1812,48 @@ mod tests {
         assert!((session.get_snapshot().tracks[0].clips[0].transform.scale - 1.5).abs() < 0.001);
         assert!(session.undo());
         assert!((session.get_snapshot().tracks[0].clips[0].transform.scale - 1.0).abs() < 0.001);
+
+        // Keyframe & easing FFI roundtrip
+        session
+            .upsert_keyframe(
+                first_clip_id.clone(),
+                "transform.opacity".to_string(),
+                0,
+                0.2,
+                FfiEasingCurve::Linear,
+                true,
+            )
+            .unwrap();
+        session
+            .upsert_keyframe(
+                first_clip_id.clone(),
+                "transform.opacity".to_string(),
+                1000,
+                1.0,
+                FfiEasingCurve::EaseOut,
+                true,
+            )
+            .unwrap();
+        let eval_mid = session.evaluate_clip_at(first_clip_id.clone(), 500).unwrap();
+        assert!((eval_mid.transform.opacity - 0.6).abs() < 0.01);
+        session
+            .set_keyframe_easing(
+                first_clip_id.clone(),
+                "transform.opacity".to_string(),
+                0,
+                FfiEasingCurve::CubicBezier {
+                    x1: 0.1,
+                    y1: 0.9,
+                    x2: 0.2,
+                    y2: 1.0,
+                },
+            )
+            .unwrap();
+        let eval_steep = session.evaluate_clip_at(first_clip_id.clone(), 250).unwrap();
+        assert!(eval_steep.transform.opacity > 0.65);
+        assert!(session
+            .delete_keyframe(first_clip_id, "transform.opacity".to_string(), 1000)
+            .unwrap());
 
         let catalog_json = include_str!("../../../effects-catalog/index.json");
         let parsed_index = parse_catalog_index_json(catalog_json.to_string()).unwrap();

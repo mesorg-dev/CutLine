@@ -1,5 +1,6 @@
 pub mod effects;
 pub mod error;
+pub mod keyframes;
 pub mod models;
 pub mod project;
 pub mod timeline;
@@ -9,6 +10,11 @@ pub use effects::{
     EffectManifest, EffectParamSpec,
 };
 pub use error::CoreError;
+pub use keyframes::{
+    effect_param_key, evaluate_clip_state, evaluate_curve, evaluate_track, solve_cubic_bezier,
+    EasingCurve, EvaluatedClipState, Keyframe, KeyframeTrack, KEYFRAME_MERGE_TOLERANCE_MS,
+    KF_OFFSET_X, KF_OFFSET_Y, KF_OPACITY, KF_ROTATION, KF_SCALE,
+};
 pub use models::{
     BeatTrackState, BitrateMode, ClipSegment, ClipTransform, EffectInstance, ExportConfig,
     ExportFormat, MediaAsset, MediaKind, Project, ProjectMeta, ProxyConfig, ProxyQuality,
@@ -27,12 +33,13 @@ pub use project::{
 pub use timeline::{
     add_clip_effect, add_clip_to_track, add_media_asset, add_segment, add_segment_to_timeline,
     add_track, clamp_transition_duration_ms, clear_clip_transition_in, clear_work_area, delete_clip,
-    delete_segment, delete_track, duplicate_clip, frame_duration_ms, move_clip, quantize_to_frame,
-    remove_clip_effect, reset_clip_transform, set_asset_proxy_path, set_asset_waveform_peaks,
-    set_clip_effect_param, set_clip_speed, set_clip_transform, set_clip_transition_in,
-    set_work_area, snap_time, split_clip, toggle_clip_effect, toggle_track_mute,
-    total_timeline_duration_ms, trim_clip, update_proxy_config, EditFeedback, ProjectHistory,
-    SnapResult, SnapTarget, TrimEdge, MAX_HISTORY_STEPS, MIN_TRANSITION_DURATION_MS,
+    delete_keyframe, delete_segment, delete_track, duplicate_clip, evaluate_clip_at,
+    frame_duration_ms, move_clip, quantize_to_frame, remove_clip_effect, reset_clip_transform,
+    set_asset_proxy_path, set_asset_waveform_peaks, set_clip_effect_param, set_clip_speed,
+    set_clip_transform, set_clip_transition_in, set_keyframe_easing, set_work_area, snap_time,
+    split_clip, toggle_clip_effect, toggle_track_mute, total_timeline_duration_ms, trim_clip,
+    update_proxy_config, upsert_keyframe, EditFeedback, ProjectHistory, SnapResult, SnapTarget,
+    TrimEdge, MAX_HISTORY_STEPS, MIN_TRANSITION_DURATION_MS,
 };
 
 #[cfg(test)]
@@ -1026,5 +1033,86 @@ step = 0.1
             project.tracks[0].clips.iter().find(|c| c.id == dup_id).unwrap().transform,
             clamped
         );
+    }
+
+    #[test]
+    fn bezier_curve_solver_and_keyframe_interpolation_are_accurate() {
+        use std::collections::BTreeMap;
+
+        // Endpoint guarantees and cubic bezier analytical midpoint (symmetric curve passes through (0.5, 0.5))
+        assert_eq!(evaluate_curve(&EasingCurve::Linear, 0.0), 0.0);
+        assert_eq!(evaluate_curve(&EasingCurve::Linear, 1.0), 1.0);
+        assert!((evaluate_curve(&EasingCurve::Linear, 0.37) - 0.37).abs() < 1e-5);
+        assert!((solve_cubic_bezier(0.42, 0.0, 0.58, 1.0, 0.5) - 0.5).abs() < 1e-4);
+
+        // EaseOut rises faster than Linear in the first half; EaseIn stays lower than Linear
+        assert!(evaluate_curve(&EasingCurve::EaseOut, 0.25) > 0.25);
+        assert!(evaluate_curve(&EasingCurve::EaseIn, 0.25) < 0.25);
+        assert!(evaluate_curve(&EasingCurve::EaseOutExpo, 0.2) > 0.7);
+        assert!(evaluate_curve(&EasingCurve::EaseInExpo, 0.2) < 0.05);
+        assert!(evaluate_curve(&EasingCurve::Overshoot, 0.7) > 1.0);
+
+        // Empty, single-key, before-first, after-last, and multi-key interpolation
+        let empty = KeyframeTrack {
+            property: KF_SCALE.to_string(),
+            points: vec![],
+        };
+        assert!((evaluate_track(&empty, 500, 1.25) - 1.25).abs() < 1e-5);
+
+        let single = KeyframeTrack {
+            property: KF_SCALE.to_string(),
+            points: vec![Keyframe {
+                time_ms: 800,
+                value: 2.0,
+                easing: EasingCurve::Linear,
+            }],
+        };
+        assert!((evaluate_track(&single, 0, 1.0) - 2.0).abs() < 1e-5);
+        assert!((evaluate_track(&single, 3000, 1.0) - 2.0).abs() < 1e-5);
+
+        let (mut project, video_asset, _) = test_project_with_video_and_audio_assets();
+        let v1 = project.tracks[0].id.clone();
+        let clip_id =
+            add_clip_to_track(&mut project, &v1, &video_asset, Some(0), 0, 2000, 1.0).unwrap();
+
+        let fx_inst = add_clip_effect(&mut project, &clip_id, "color-basic", BTreeMap::from([("exposure".to_string(), 0.0)])).unwrap();
+        let fx_prop = effect_param_key(&fx_inst, "exposure");
+
+        upsert_keyframe(&mut project, &clip_id, KF_SCALE, 0, 1.0, EasingCurve::Linear).unwrap();
+        upsert_keyframe(&mut project, &clip_id, KF_SCALE, 1000, 2.0, EasingCurve::EaseOut).unwrap();
+        // Upsert within +/- 20ms merges cleanly onto existing 1000ms keyframe
+        upsert_keyframe(&mut project, &clip_id, KF_SCALE, 1015, 3.0, EasingCurve::Linear).unwrap();
+        assert_eq!(project.tracks[0].clips[0].keyframes[0].points.len(), 2);
+
+        upsert_keyframe(&mut project, &clip_id, &fx_prop, 0, 0.0, EasingCurve::Linear).unwrap();
+        upsert_keyframe(&mut project, &clip_id, &fx_prop, 1000, 0.8, EasingCurve::Linear).unwrap();
+
+        let mid = evaluate_clip_at(&project, &clip_id, 500).unwrap();
+        assert!((mid.transform.scale - 2.0).abs() < 1e-3);
+        assert!((mid.effect_params[&fx_prop] - 0.4).abs() < 1e-3);
+
+        // Before first key and after last key clamp to endpoints
+        let after = evaluate_clip_at(&project, &clip_id, 1800).unwrap();
+        assert!((after.transform.scale - 3.0).abs() < 1e-4);
+
+        // Set easing curve & delete point
+        set_keyframe_easing(
+            &mut project,
+            &clip_id,
+            KF_SCALE,
+            0,
+            EasingCurve::CubicBezier {
+                x1: 0.1,
+                y1: 0.9,
+                x2: 0.2,
+                y2: 1.0,
+            },
+        )
+        .unwrap();
+        let steep = evaluate_clip_at(&project, &clip_id, 250).unwrap();
+        assert!(steep.transform.scale > 2.2);
+
+        assert!(delete_keyframe(&mut project, &clip_id, KF_SCALE, 1005).unwrap());
+        assert_eq!(project.tracks[0].clips[0].keyframes[0].points.len(), 1);
     }
 }

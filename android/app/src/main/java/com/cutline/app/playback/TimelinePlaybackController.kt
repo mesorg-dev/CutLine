@@ -22,8 +22,10 @@ import androidx.media3.exoplayer.SeekParameters
 import com.cutline.app.effects.EffectChainBuilder
 import com.cutline.app.effects.EffectsRepository
 import com.cutline.app.effects.InstalledEffectPackage
+import com.cutline.app.effects.toKeyframePointMap
 import com.cutline.app.logging.CutlineLogger
 import com.cutline.app.media.PrerenderState
+import com.cutline.app.ui.timeline.KeyframeEvaluator
 import com.cutline.app.ui.timeline.TimelineMath
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -39,6 +41,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import uniffi.cutline_ffi.FfiClipTransform
+import uniffi.cutline_ffi.FfiKeyframeTrack
 import uniffi.cutline_ffi.FfiMediaAsset
 import uniffi.cutline_ffi.FfiTimelineClip
 import uniffi.cutline_ffi.FfiTimelineSnapshot
@@ -111,6 +114,8 @@ class TimelinePlaybackController(
     private var installedEffects: Map<String, InstalledEffectPackage> = emptyMap()
     private val liveEffectParams = ConcurrentHashMap<String, AtomicReference<FloatArray>>()
     private val liveClipTransforms = ConcurrentHashMap<String, AtomicReference<FfiClipTransform>>()
+    private val liveClipKeyframes =
+        ConcurrentHashMap<String, AtomicReference<Map<String, List<KeyframeEvaluator.Point>>>>()
     private var playbackJob: Job? = null
 
     private val scrubRequests = MutableStateFlow<ScrubRequest?>(null)
@@ -200,6 +205,9 @@ class TimelinePlaybackController(
     ) {
         if (isReleased) return
         runOnMain {
+            val activeBefore = findActiveVideoClip(_playheadMs.value)
+            val prevTransform = activeBefore?.clip?.id?.let { liveClipTransforms[it]?.get() }
+            val prevKeyframes = activeBefore?.clip?.id?.let { liveClipKeyframes[it]?.get() }
             snapshot = nextSnapshot
             useProxies = proxiesEnabled
             prerenderReady = readyPrerender
@@ -220,10 +228,12 @@ class TimelinePlaybackController(
                     _previewBitmap.value = null
                 } else {
                     val key = clipKey(activeVideo)
+                    val clipOffsetMs =
+                        (activeVideo.sourcePosMs - activeVideo.clip.sourceInMs.toLong())
+                            .coerceAtLeast(0L)
+                    val animatedChanged = prevTransform != liveClipTransforms[activeVideo.clip.id]?.get() ||
+                        prevKeyframes != liveClipKeyframes[activeVideo.clip.id]?.get()
                     if (activeVideoKey != null && activeVideoKey != key && _videoSurfaceReady.value) {
-                        val clipOffsetMs =
-                            (activeVideo.sourcePosMs - activeVideo.clip.sourceInMs.toLong())
-                                .coerceAtLeast(0L)
                         acquirePlayerForClip(
                             activeVideo = activeVideo,
                             key = key,
@@ -231,6 +241,12 @@ class TimelinePlaybackController(
                             playWhenReady = false,
                             seekParameters = SeekParameters.EXACT,
                         )
+                    } else if (animatedChanged && _videoSurfaceReady.value && activeVideoKey == key) {
+                        val player = primaryPlayer
+                        if (player != null) {
+                            player.setSeekParameters(SeekParameters.EXACT)
+                            player.seekTo(clipOffsetMs)
+                        }
                     } else if (!_videoSurfaceReady.value) {
                         requestScrubPreview(_playheadMs.value, exactOnly = true)
                     }
@@ -306,7 +322,23 @@ class TimelinePlaybackController(
     ) {
         if (isReleased) return
         liveClipTransforms.getOrPut(clipId) { AtomicReference(transform) }.set(transform)
+        nudgePausedVideoForClip(clipId)
+    }
 
+    /**
+     * Updates keyframe tracks in-place for real-time curve & slider updates while paused.
+     */
+    fun updateLiveClipKeyframes(
+        clipId: String,
+        tracks: List<FfiKeyframeTrack>,
+    ) {
+        if (isReleased) return
+        val pointMap = tracks.toKeyframePointMap()
+        liveClipKeyframes.getOrPut(clipId) { AtomicReference(pointMap) }.set(pointMap)
+        nudgePausedVideoForClip(clipId)
+    }
+
+    private fun nudgePausedVideoForClip(clipId: String) {
         if (!_isPlaying.value) {
             runOnMain {
                 val activeVideo = findActiveVideoClip(_playheadMs.value) ?: return@runOnMain
@@ -337,12 +369,14 @@ class TimelinePlaybackController(
         val loaded = repo.listInstalledPackages().associateBy { it.manifest.id }
         installedEffects = loaded
 
-        // Keep live AtomicReference maps synchronized with clip parameters & transforms
+        // Keep live AtomicReference maps synchronized with clip parameters, transforms & keyframes
         val current = snapshot ?: return
         for (track in current.tracks) {
             if (track.kind != FfiTrackKind.VIDEO) continue
             for (clip in track.clips) {
                 liveClipTransforms.getOrPut(clip.id) { AtomicReference(clip.transform) }.set(clip.transform)
+                val pointMap = clip.keyframes.toKeyframePointMap()
+                liveClipKeyframes.getOrPut(clip.id) { AtomicReference(pointMap) }.set(pointMap)
                 for (inst in clip.effects) {
                     val pkg = loaded[inst.effectId] ?: continue
                     val packed = EffectChainBuilder.packParams(pkg.manifest, inst.params)
@@ -594,11 +628,15 @@ class TimelinePlaybackController(
         val hasLiveXform = liveClipTransforms[ref.clip.id]?.get()?.let {
             !EffectChainBuilder.isIdentityTransform(it)
         } ?: false
+        val hasLiveXformKf = liveClipKeyframes[ref.clip.id]?.get()?.keys?.any {
+            it.startsWith("transform.")
+        } ?: false
         val fxSig = EffectChainBuilder.clipEffectSignature(
             clip = ref.clip,
             nextClipOnTrack = ref.nextClipOnTrack,
             installedPackageVersions = versions,
             hasLiveTransform = hasLiveXform,
+            hasLiveTransformKeyframes = hasLiveXformKf,
         )
         return "${ref.clip.id}:${ref.mediaPath}:${ref.clip.sourceInMs}:${ref.clip.sourceOutMs}:$fxSig"
     }
@@ -967,6 +1005,7 @@ class TimelinePlaybackController(
             installedPackages = installedEffects,
             liveParamsOverride = liveEffectParams,
             liveTransformOverride = liveClipTransforms,
+            liveKeyframesOverride = liveClipKeyframes,
         )
         runCatching {
             player.setSeekParameters(seekParameters)
@@ -1002,6 +1041,7 @@ class TimelinePlaybackController(
                 installedPackages = installedEffects,
                 liveParamsOverride = liveEffectParams,
                 liveTransformOverride = liveClipTransforms,
+                liveKeyframesOverride = liveClipKeyframes,
             )
             standby.setVideoEffects(clipEffects)
             val item = buildClippedMediaItem(

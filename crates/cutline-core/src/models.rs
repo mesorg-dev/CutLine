@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 use cutline_audio::{filter_beats, BeatMarker};
 use serde::{Deserialize, Serialize};
 
+use crate::keyframes::KeyframeTrack;
+
 pub const MIN_DIMENSION: u32 = 256;
 pub const MAX_DIMENSION: u32 = 4096;
 pub const MIN_FPS: u32 = 15;
@@ -377,6 +379,8 @@ pub struct TimelineClip {
     pub effects: Vec<EffectInstance>,
     #[serde(default)]
     pub transform: ClipTransform,
+    #[serde(default)]
+    pub keyframes: Vec<KeyframeTrack>,
 }
 
 const fn default_clip_speed() -> f32 {

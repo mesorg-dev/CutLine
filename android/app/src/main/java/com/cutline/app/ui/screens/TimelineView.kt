@@ -1192,6 +1192,34 @@ private fun TimelineClipBody(
             )
         }
 
+        // Keyframe white diamonds along the bottom edge when selected
+        if (isSelected && clip.keyframes.isNotEmpty() && rawWidthPx > 1f) {
+            val clipDurMs = clip.timelineDurationMs.toLong().coerceAtLeast(1L)
+            val uniqueTimesMs = remember(clip.keyframes) {
+                clip.keyframes.flatMap { tr -> tr.points.map { it.timeMs.toLong() } }.distinct().sorted()
+            }
+            if (uniqueTimesMs.isNotEmpty()) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val r = 3.8.dp.toPx()
+                    val cy = size.height - 6.dp.toPx()
+                    for (tMs in uniqueTimesMs) {
+                        val frac = (tMs.toFloat() / clipDurMs.toFloat()).coerceIn(0f, 1f)
+                        val cx = (rawLeftPx - visLeftPx) + frac * rawWidthPx
+                        if (cx in -r..(size.width + r)) {
+                            val dPath = Path().apply {
+                                moveTo(cx, cy - r)
+                                lineTo(cx + r, cy)
+                                lineTo(cx, cy + r)
+                                lineTo(cx - r, cy)
+                                close()
+                            }
+                            drawPath(path = dPath, color = CutlinePalette.AccentPrimary)
+                        }
+                    }
+                }
+            }
+        }
+
         // Unbroken outline / selection border anchored strictly to rawLeftPx..rawRightPx
         Canvas(modifier = Modifier.fillMaxSize()) {
             val strokePx = if (isSelected || isDragging) 2.dp.toPx() else 1.dp.toPx()
