@@ -1,6 +1,7 @@
 package com.cutline.app.ui.screens
 
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.view.HapticFeedbackConstants
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -80,6 +81,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
+import com.cutline.app.media.ClipTimeJobState
 import com.cutline.app.media.ThumbnailCache
 import com.cutline.app.ui.theme.CutlinePalette
 import com.cutline.app.ui.theme.CutlineRadius
@@ -141,6 +143,7 @@ fun TimelineView(
     onEndGesture: () -> Unit,
     onCancelGesture: () -> Unit,
     onOpenClipTransition: (String) -> Unit = {},
+    timeJobs: Map<String, ClipTimeJobState> = emptyMap(),
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
@@ -557,6 +560,7 @@ fun TimelineView(
                                                         viewportWidthPx = viewportWidthPx,
                                                         rowHeight = rowHeight,
                                                         thumbnailCache = thumbnailCache,
+                                                        timeJob = timeJobs[clip.id],
                                                         modifier = Modifier
                                                             .offset { IntOffset(visLeftPx.roundToInt(), 0) }
                                                             .zIndex(
@@ -1069,6 +1073,7 @@ private fun TimelineClipBody(
     viewportWidthPx: Float,
     rowHeight: Dp,
     thumbnailCache: ThumbnailCache,
+    timeJob: ClipTimeJobState? = null,
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
@@ -1104,8 +1109,15 @@ private fun TimelineClipBody(
 
     // Preload visible filmstrip tiles into ThumbnailCache without squeezing.
     var cacheEpoch by remember { mutableStateOf(0) }
-    LaunchedEffect(clip.id, visStartTile, visEndTile, totalTiles, effectiveVideoPath) {
-        if (trackKind == FfiTrackKind.VIDEO && asset != null && asset.kind == FfiMediaKind.VIDEO && effectiveVideoPath != null) {
+    val stillBitmap = remember(asset?.id, asset?.sourcePath, asset?.isStillImage) {
+        if (asset != null && asset.isStillImage && File(asset.sourcePath).exists()) {
+            runCatching { BitmapFactory.decodeFile(asset.sourcePath) }.getOrNull()
+        } else {
+            null
+        }
+    }
+    LaunchedEffect(clip.id, visStartTile, visEndTile, totalTiles, effectiveVideoPath, asset?.isStillImage) {
+        if (trackKind == FfiTrackKind.VIDEO && asset != null && !asset.isStillImage && asset.kind == FfiMediaKind.VIDEO && effectiveVideoPath != null) {
             val startTs = clip.sourceInMs + ((visStartTile.toFloat() / totalTiles) * sourceSpanMs).roundToLong().toULong()
             val endTs = clip.sourceInMs + (((visEndTile + 1).toFloat() / totalTiles).coerceAtMost(1f) * sourceSpanMs).roundToLong().toULong()
             thumbnailCache.loadClipThumbnails(
@@ -1149,24 +1161,11 @@ private fun TimelineClipBody(
             .clipToBounds(),
     ) {
         if (trackKind == FfiTrackKind.VIDEO && asset != null) {
-            val cachedSamples = remember(cacheEpoch, clip.id, visStartTile, visEndTile, totalTiles) {
-                val startTs = clip.sourceInMs + ((visStartTile.toFloat() / totalTiles) * sourceSpanMs).roundToLong().toULong()
-                val endTs = clip.sourceInMs + (((visEndTile + 1).toFloat() / totalTiles).coerceAtMost(1f) * sourceSpanMs).roundToLong().toULong()
-                thumbnailCache.getCachedThumbnails(
-                    asset.id,
-                    startTs,
-                    endTs.coerceAtLeast(startTs + 1uL),
-                    count = (visEndTile - visStartTile + 1).coerceIn(3, 6),
-                )
-            }
-
-            for (tileIdx in visStartTile..visEndTile) {
-                val tileXInVis = (rawLeftPx - visLeftPx) + tileIdx * tileWidthPx
-                val sampleIdx = (tileIdx - visStartTile).coerceIn(0, (cachedSamples.size - 1).coerceAtLeast(0))
-                val bmp: Bitmap? = cachedSamples.getOrNull(sampleIdx)
-                if (bmp != null) {
+            if (stillBitmap != null) {
+                for (tileIdx in visStartTile..visEndTile) {
+                    val tileXInVis = (rawLeftPx - visLeftPx) + tileIdx * tileWidthPx
                     Image(
-                        bitmap = bmp.asImageBitmap(),
+                        bitmap = stillBitmap.asImageBitmap(),
                         contentDescription = null,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
@@ -1174,6 +1173,34 @@ private fun TimelineClipBody(
                             .width(tileWidthDp)
                             .fillMaxHeight(),
                     )
+                }
+            } else {
+                val cachedSamples = remember(cacheEpoch, clip.id, visStartTile, visEndTile, totalTiles) {
+                    val startTs = clip.sourceInMs + ((visStartTile.toFloat() / totalTiles) * sourceSpanMs).roundToLong().toULong()
+                    val endTs = clip.sourceInMs + (((visEndTile + 1).toFloat() / totalTiles).coerceAtMost(1f) * sourceSpanMs).roundToLong().toULong()
+                    thumbnailCache.getCachedThumbnails(
+                        asset.id,
+                        startTs,
+                        endTs.coerceAtLeast(startTs + 1uL),
+                        count = (visEndTile - visStartTile + 1).coerceIn(3, 6),
+                    )
+                }
+
+                for (tileIdx in visStartTile..visEndTile) {
+                    val tileXInVis = (rawLeftPx - visLeftPx) + tileIdx * tileWidthPx
+                    val sampleIdx = (tileIdx - visStartTile).coerceIn(0, (cachedSamples.size - 1).coerceAtLeast(0))
+                    val bmp: Bitmap? = cachedSamples.getOrNull(sampleIdx)
+                    if (bmp != null) {
+                        Image(
+                            bitmap = bmp.asImageBitmap(),
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .offset { IntOffset(tileXInVis.roundToInt(), 0) }
+                                .width(tileWidthDp)
+                                .fillMaxHeight(),
+                        )
+                    }
                 }
             }
         } else if (asset != null && asset.waveformPeaks.isNotEmpty()) {
@@ -1283,9 +1310,11 @@ private fun TimelineClipBody(
                 )
             }
 
-            val hasSpeedBadge = abs(clip.speed - 1.0f) > 0.02f
+            val hasRampBadge = !clip.speedRamp.isNullOrEmpty()
+            val hasSpeedBadge = hasRampBadge || abs(clip.speed - 1.0f) > 0.02f
+            val hasRevBadge = clip.reversed
             val hasFxBadge = clip.effects.isNotEmpty()
-            if (visWidthPx > 72f && (hasSpeedBadge || hasFxBadge)) {
+            if (visWidthPx > 72f && (hasSpeedBadge || hasRevBadge || hasFxBadge)) {
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(3.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -1293,14 +1322,30 @@ private fun TimelineClipBody(
                         .align(Alignment.TopEnd)
                         .padding(top = 4.dp, end = rightShift),
                 ) {
-                    if (hasSpeedBadge) {
+                    if (hasRevBadge) {
                         Box(
                             modifier = Modifier
                                 .background(CutlinePalette.ClipChipOverlay, RoundedCornerShape(5.dp))
                                 .padding(horizontal = 5.dp, vertical = 2.dp),
                         ) {
                             Text(
-                                text = String.format(Locale.US, "%.2gx", clip.speed),
+                                text = "REV",
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, lineHeight = 12.sp),
+                                color = Color(0xFFFFB74D),
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                    if (hasSpeedBadge) {
+                        val spdText = if (hasRampBadge) "RAMP" else String.format(Locale.US, "%.2gx", clip.speed)
+                        Box(
+                            modifier = Modifier
+                                .background(CutlinePalette.ClipChipOverlay, RoundedCornerShape(5.dp))
+                                .padding(horizontal = 5.dp, vertical = 2.dp),
+                        ) {
+                            Text(
+                                text = spdText,
                                 style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, lineHeight = 12.sp),
                                 color = CutlinePalette.AccentPrimary,
                                 maxLines = 1,
@@ -1327,6 +1372,16 @@ private fun TimelineClipBody(
                     }
                 }
             }
+        }
+
+        if (timeJob is ClipTimeJobState.Processing) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .fillMaxWidth(timeJob.progress.coerceIn(0.05f, 1f))
+                    .height(3.dp)
+                    .background(CutlinePalette.WorkAreaAccent),
+            )
         }
     }
 }

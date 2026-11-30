@@ -47,6 +47,7 @@ class WorkAreaPrerenderer(
     private val scope: CoroutineScope,
     private val projectId: String,
     private val effectsRepository: EffectsRepository? = null,
+    private val clipTimeProcessor: ClipTimeProcessor? = null,
 ) {
     private val appContext: Context = context.applicationContext
     private val cacheDir: File = File(appContext.cacheDir, "prerender/$projectId").apply {
@@ -144,6 +145,7 @@ class WorkAreaPrerenderer(
                         projectFps = projectFps,
                         allowEmptyTimeline = false,
                         installedEffects = installedEffects,
+                        processedFileResolver = { c, a -> clipTimeProcessor?.resolveReadyFile(c, a) },
                     )
                 }
             }

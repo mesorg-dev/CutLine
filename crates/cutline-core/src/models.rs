@@ -4,6 +4,7 @@ use cutline_audio::{filter_beats, BeatMarker};
 use serde::{Deserialize, Serialize};
 
 use crate::keyframes::KeyframeTrack;
+use crate::speed::{compute_ramp_duration_ms, SpeedPoint};
 
 pub const MIN_DIMENSION: u32 = 256;
 pub const MAX_DIMENSION: u32 = 4096;
@@ -255,6 +256,8 @@ pub struct MediaAsset {
     pub fps: Option<f32>,
     #[serde(default)]
     pub waveform_peaks: Vec<f32>,
+    #[serde(default)]
+    pub is_still_image: bool,
 }
 
 /// Named sub-clip slice carved from a longer source asset (used by Slicer).
@@ -374,6 +377,10 @@ pub struct TimelineClip {
     #[serde(default = "default_clip_speed")]
     pub speed: f32,
     #[serde(default)]
+    pub speed_ramp: Option<Vec<SpeedPoint>>,
+    #[serde(default)]
+    pub reversed: bool,
+    #[serde(default)]
     pub transition_in: Option<TransitionRef>,
     #[serde(default)]
     pub effects: Vec<EffectInstance>,
@@ -391,8 +398,7 @@ impl TimelineClip {
     /// Returns the playback duration of this clip on the timeline in milliseconds.
     pub fn timeline_duration_ms(&self) -> u64 {
         let source_span = self.source_out_ms.saturating_sub(self.source_in_ms);
-        let speed = self.speed.clamp(MIN_CLIP_SPEED, MAX_CLIP_SPEED) as f64;
-        ((source_span as f64) / speed).round().max(1.0) as u64
+        compute_ramp_duration_ms(source_span, self.speed, self.speed_ramp.as_deref())
     }
 
     /// Returns the exclusive timeline end timestamp (`timeline_start_ms + timeline_duration_ms`).

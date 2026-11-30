@@ -71,24 +71,22 @@ import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.MovieFilter
 import androidx.compose.material.icons.outlined.Pause
+import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.Storefront
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.Transform
 import androidx.compose.material.icons.outlined.Videocam
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Slider
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -100,7 +98,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -128,6 +125,7 @@ import com.cutline.app.data.ProjectRepository
 import com.cutline.app.effects.EffectsRepository
 import com.cutline.app.effects.toEvaluatorCurve
 import com.cutline.app.logging.CutlineLogger
+import com.cutline.app.media.ClipTimeProcessor
 import com.cutline.app.media.ExportEngine
 import com.cutline.app.media.MediaImporter
 import com.cutline.app.media.PrerenderState
@@ -180,14 +178,17 @@ fun EditorScreen(
     val mediaImporter = remember(context) { MediaImporter(context.applicationContext) }
     val effectsRepository = remember(context) { EffectsRepository(context.applicationContext) }
     val thumbnailCache = remember { ThumbnailCache() }
-    val playbackController = remember(session) {
-        TimelinePlaybackController(context.applicationContext, scope, effectsRepository)
+    val clipTimeProcessor = remember(session, projectId) {
+        ClipTimeProcessor(context.applicationContext, scope, projectId)
     }
-    val prerenderer = remember(session, projectId) {
-        WorkAreaPrerenderer(context.applicationContext, scope, projectId, effectsRepository)
+    val playbackController = remember(session, clipTimeProcessor) {
+        TimelinePlaybackController(context.applicationContext, scope, effectsRepository, clipTimeProcessor)
     }
-    val exportEngine = remember(session, projectId) {
-        ExportEngine(context.applicationContext, scope, effectsRepository)
+    val prerenderer = remember(session, projectId, clipTimeProcessor) {
+        WorkAreaPrerenderer(context.applicationContext, scope, projectId, effectsRepository, clipTimeProcessor)
+    }
+    val exportEngine = remember(session, projectId, clipTimeProcessor) {
+        ExportEngine(context.applicationContext, scope, effectsRepository, clipTimeProcessor)
     }
 
     var installedEffects by remember(effectsRepository) {
@@ -342,6 +343,7 @@ fun EditorScreen(
     val prerenderState by prerenderer.state.collectAsState()
     val exportState by exportEngine.state.collectAsState()
     val proxyStatuses by proxyGenerator.statuses.collectAsState()
+    val timeJobs by clipTimeProcessor.states.collectAsState()
 
     LaunchedEffect(prerenderState) {
         val failed = prerenderState as? PrerenderState.Failed ?: return@LaunchedEffect
@@ -364,6 +366,23 @@ fun EditorScreen(
         )
         proxyGenerator.syncInitialAssets(snapshot.assets)
 
+        val assetsMap = snapshot.assets.associateBy { it.id }
+        snapshot.tracks
+            .filter { it.kind == FfiTrackKind.VIDEO }
+            .flatMap { it.clips }
+            .forEach { clip ->
+                val asset = assetsMap[clip.assetId]
+                if (clipTimeProcessor.needsProcessing(clip, asset)) {
+                    clipTimeProcessor.ensureProcessed(clip, asset) {
+                        playbackController.updatePlaybackContext(
+                            nextSnapshot = snapshot,
+                            proxiesEnabled = useProxies,
+                            readyPrerender = ready,
+                        )
+                    }
+                }
+            }
+
         if (selectedClipId != null &&
             snapshot.tracks.none { track -> track.clips.any { it.id == selectedClipId } }
         ) {
@@ -378,6 +397,7 @@ fun EditorScreen(
             prerenderer.release()
             exportEngine.release()
             proxyGenerator.release()
+            clipTimeProcessor.release()
             thumbnailCache.clear()
             runCatching { session.close() }
         }
@@ -731,10 +751,14 @@ fun EditorScreen(
             }
         },
         bottomBar = {
+            val selectedAssetIsStill = selectedClip?.let { sel ->
+                snapshot.assets.firstOrNull { it.id == sel.assetId }?.isStillImage == true
+            } ?: false
             EditorBottomToolbar(
                 selectedClip = selectedClip,
                 selectedClipIsVideo = selectedClipIsVideo,
                 canSplit = canSplitAtPlayhead,
+                canFreeze = isPlayheadInsideSelectedVideoClip && !selectedAssetIsStill,
                 showTrackMenu = showTrackMenu,
                 onDismissTrackMenu = { showTrackMenu = false },
                 onAddVideo = {
@@ -784,6 +808,30 @@ fun EditorScreen(
                     }.onFailure { showError(it) }
                 },
                 onOpenSpeed = { showSpeedDialog = true },
+                onFreezeFrame = {
+                    val clip = selectedClip ?: return@EditorBottomToolbar
+                    val asset = snapshot.assets.firstOrNull { it.id == clip.assetId }
+                        ?: return@EditorBottomToolbar
+                    playbackController.pause()
+                    val atPlayheadMs = playheadMs
+                    val localMs = (atPlayheadMs - clip.timelineStartMs.toLong())
+                        .coerceIn(0L, clip.timelineDurationMs.toLong())
+                    scope.launch {
+                        runCatching {
+                            val srcMs = session.mapClipTimelineToSourceMs(clip.id, localMs.toULong()).toLong()
+                            val pngResult = clipTimeProcessor.extractFreezeFramePng(asset.sourcePath, srcMs)
+                            val pngFile = pngResult.getOrThrow()
+                            val freezeId = session.insertFreezeFrame(
+                                clipId = clip.id,
+                                timelineAtMs = atPlayheadMs.toULong(),
+                                stillImagePath = pngFile.absolutePath,
+                                durationMs = 2000uL,
+                            )
+                            selectedClipId = freezeId
+                            refreshSnapshot(saveAfter = true)
+                        }.onFailure { showError(it) }
+                    }
+                },
                 onDuplicateClip = {
                     val clip = selectedClip ?: return@EditorBottomToolbar
                     playbackController.pause()
@@ -1127,6 +1175,7 @@ fun EditorScreen(
                 useProxies = useProxies,
                 prerenderReady = isPrerenderReady,
                 thumbnailCache = thumbnailCache,
+                timeJobs = timeJobs,
                 onScrubStart = { playbackController.pause() },
                 onScrubTo = { ms -> playbackController.seekTo(ms) },
                 onSelectClip = { clipId -> selectedClipId = clipId },
@@ -1445,13 +1494,34 @@ fun EditorScreen(
     }
 
     if (showSpeedDialog && selectedClip != null) {
-        ClipSpeedDialog(
-            initialSpeed = selectedClip.speed,
-            onConfirm = { newSpeed ->
-                showSpeedDialog = false
+        SpeedSheet(
+            clip = selectedClip,
+            isVideoClip = selectedClipIsVideo,
+            onApplyConstantSpeed = { newSpeed ->
                 playbackController.pause()
                 runCatching {
                     session.setClipSpeed(selectedClip.id, newSpeed)
+                    refreshSnapshot(saveAfter = true)
+                }.onFailure { showError(it) }
+            },
+            onApplySpeedRamp = { points ->
+                playbackController.pause()
+                runCatching {
+                    session.setClipSpeedRamp(selectedClip.id, points, true)
+                    refreshSnapshot(saveAfter = true)
+                }.onFailure { showError(it) }
+            },
+            onApplySpeedPreset = { preset ->
+                playbackController.pause()
+                runCatching {
+                    session.applySpeedPreset(selectedClip.id, preset)
+                    refreshSnapshot(saveAfter = true)
+                }.onFailure { showError(it) }
+            },
+            onToggleReversed = { rev ->
+                playbackController.pause()
+                runCatching {
+                    session.setClipReversed(selectedClip.id, rev)
                     refreshSnapshot(saveAfter = true)
                 }.onFailure { showError(it) }
             },
@@ -1953,6 +2023,7 @@ private fun EditorBottomToolbar(
     selectedClip: FfiTimelineClip?,
     selectedClipIsVideo: Boolean,
     canSplit: Boolean,
+    canFreeze: Boolean,
     showTrackMenu: Boolean,
     onDismissTrackMenu: () -> Unit,
     onAddVideo: () -> Unit,
@@ -1967,6 +2038,7 @@ private fun EditorBottomToolbar(
     onOpenTransform: () -> Unit,
     onSplitClip: () -> Unit,
     onOpenSpeed: () -> Unit,
+    onFreezeFrame: () -> Unit,
     onDuplicateClip: () -> Unit,
     onDeleteClip: () -> Unit,
     onClearSelection: () -> Unit,
@@ -2077,6 +2149,15 @@ private fun EditorBottomToolbar(
                             onClick = onOpenSpeed,
                             modifier = Modifier.widthIn(min = 60.dp).padding(horizontal = 4.dp),
                         )
+                        if (isVideoClip) {
+                            ToolbarActionItem(
+                                icon = Icons.Outlined.PhotoCamera,
+                                label = "Стоп-кадр",
+                                enabled = canFreeze,
+                                onClick = onFreezeFrame,
+                                modifier = Modifier.widthIn(min = 64.dp).padding(horizontal = 4.dp),
+                            )
+                        }
                         ToolbarActionItem(
                             icon = Icons.Outlined.ContentCopy,
                             label = "Дубль",
@@ -2138,68 +2219,6 @@ private fun ToolbarActionItem(
             overflow = TextOverflow.Ellipsis,
         )
     }
-}
-
-@Composable
-private fun ClipSpeedDialog(
-    initialSpeed: Float,
-    onConfirm: (Float) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    var speed by remember(initialSpeed) {
-        mutableFloatStateOf(initialSpeed.coerceIn(0.25f, 4.0f))
-    }
-    val presets = listOf(0.5f, 1.0f, 1.5f, 2.0f)
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-        title = { Text("Скорость клипа") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(
-                    text = String.format(Locale.US, "%.2fx", speed),
-                    style = MaterialTheme.typography.titleLarge,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-                Slider(
-                    value = speed,
-                    onValueChange = { speed = (it * 20f).toInt() / 20f },
-                    valueRange = 0.25f..4.0f,
-                )
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                ) {
-                    presets.forEach { p ->
-                        FilterChip(
-                            selected = abs(speed - p) < 0.03f,
-                            onClick = { speed = p },
-                            label = {
-                                Text(
-                                    text = "${p}x",
-                                    maxLines = 1,
-                                    softWrap = false,
-                                )
-                            },
-                        )
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = { onConfirm(speed.coerceIn(0.25f, 4.0f)) }) {
-                Text("Применить")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Отмена")
-            }
-        },
-    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

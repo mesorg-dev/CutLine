@@ -33,6 +33,7 @@ class CompositionBuilderTest {
             height = 1920u,
             fps = 30f,
             waveformPeaks = emptyList(),
+            isStillImage = false,
         )
         return FfiTimelineSnapshot(
             meta = FfiProjectMeta(
@@ -96,6 +97,8 @@ class CompositionBuilderTest {
         sourceInMs = sourceInMs,
         sourceOutMs = sourceInMs + (durationMs.toDouble() * speed).toULong(),
         speed = speed,
+        speedRamp = null,
+        reversed = false,
         transitionIn = null,
         effects = emptyList(),
         transform = FfiClipTransform(0f, 0f, 1f, 0f, 1f),

@@ -3,6 +3,7 @@ pub mod error;
 pub mod keyframes;
 pub mod models;
 pub mod project;
+pub mod speed;
 pub mod timeline;
 
 pub use effects::{
@@ -30,16 +31,23 @@ pub use project::{
     core_version, create_project, deserialize_project, recommended_bitrate_kbps,
     serialize_project, validate_project_params, validate_proxy_config,
 };
+pub use speed::{
+    compute_ramp_duration_ms, evaluate_speed_at_progress, map_forward_source_to_timeline_ms,
+    map_timeline_to_source_offset_ms, normalize_speed_points, split_speed_ramp_at, SpeedPoint,
+    SpeedPreset, DEFAULT_FREEZE_DURATION_MS, MAX_FREEZE_DURATION_MS, MAX_SPEED_RAMP,
+    MIN_FREEZE_DURATION_MS, MIN_SPEED_RAMP,
+};
 pub use timeline::{
     add_clip_effect, add_clip_to_track, add_media_asset, add_segment, add_segment_to_timeline,
-    add_track, clamp_transition_duration_ms, clear_clip_transition_in, clear_work_area, delete_clip,
-    delete_keyframe, delete_segment, delete_track, duplicate_clip, evaluate_clip_at,
-    frame_duration_ms, move_clip, quantize_to_frame, remove_clip_effect, reset_clip_transform,
-    set_asset_proxy_path, set_asset_waveform_peaks, set_clip_effect_param, set_clip_speed,
-    set_clip_transform, set_clip_transition_in, set_keyframe_easing, set_work_area, snap_time,
-    split_clip, toggle_clip_effect, toggle_track_mute, total_timeline_duration_ms, trim_clip,
-    update_proxy_config, upsert_keyframe, EditFeedback, ProjectHistory, SnapResult, SnapTarget,
-    TrimEdge, MAX_HISTORY_STEPS, MIN_TRANSITION_DURATION_MS,
+    add_track, apply_speed_preset, clamp_transition_duration_ms, clear_clip_transition_in,
+    clear_work_area, delete_clip, delete_keyframe, delete_segment, delete_track, duplicate_clip,
+    evaluate_clip_at, frame_duration_ms, insert_freeze_frame, map_clip_timeline_to_source_ms,
+    move_clip, quantize_to_frame, remove_clip_effect, reset_clip_transform, set_asset_proxy_path,
+    set_asset_waveform_peaks, set_clip_effect_param, set_clip_reversed, set_clip_speed,
+    set_clip_speed_ramp, set_clip_transform, set_clip_transition_in, set_keyframe_easing,
+    set_work_area, snap_time, split_clip, toggle_clip_effect, toggle_track_mute,
+    total_timeline_duration_ms, trim_clip, update_proxy_config, upsert_keyframe, EditFeedback,
+    ProjectHistory, SnapResult, SnapTarget, TrimEdge, MAX_HISTORY_STEPS, MIN_TRANSITION_DURATION_MS,
 };
 
 #[cfg(test)]
@@ -1114,5 +1122,89 @@ step = 0.1
 
         assert!(delete_keyframe(&mut project, &clip_id, KF_SCALE, 1005).unwrap());
         assert_eq!(project.tracks[0].clips[0].keyframes[0].points.len(), 1);
+    }
+
+    #[test]
+    fn speed_ramping_reverse_and_freeze_frame_work_accurately() {
+        // Constant 2x curve via SpeedPoint equals span / 2
+        let two_x = vec![
+            SpeedPoint {
+                source_progress: 0.0,
+                speed: 2.0,
+            },
+            SpeedPoint {
+                source_progress: 1.0,
+                speed: 2.0,
+            },
+        ];
+        assert_eq!(compute_ramp_duration_ms(4000, 1.0, Some(&two_x)), 2000);
+
+        // Linearly ramping curve round-trips source <-> timeline accurately
+        let ramp = vec![
+            SpeedPoint {
+                source_progress: 0.0,
+                speed: 0.5,
+            },
+            SpeedPoint {
+                source_progress: 0.5,
+                speed: 2.0,
+            },
+            SpeedPoint {
+                source_progress: 1.0,
+                speed: 4.0,
+            },
+        ];
+        let total_tl = compute_ramp_duration_ms(6000, 1.0, Some(&ramp));
+        assert!(total_tl > 2500 && total_tl < 7000);
+        let src_mid = map_timeline_to_source_offset_ms(total_tl / 2, 6000, 1.0, Some(&ramp), false);
+        let tl_back = map_forward_source_to_timeline_ms(src_mid, 6000, 1.0, Some(&ramp));
+        assert!(tl_back.abs_diff(total_tl / 2) <= 2);
+
+        // Reverse flips source offset endpoints
+        assert_eq!(
+            map_timeline_to_source_offset_ms(0, 6000, 1.0, Some(&ramp), true),
+            6000
+        );
+        assert_eq!(
+            map_timeline_to_source_offset_ms(total_tl, 6000, 1.0, Some(&ramp), true),
+            0
+        );
+
+        let (mut project, video_asset, _) = test_project_with_video_and_audio_assets();
+        let v1 = project.tracks[0].id.clone();
+        let c1 = add_clip_to_track(&mut project, &v1, &video_asset, Some(0), 0, 4000, 1.0).unwrap();
+        let _c2 =
+            add_clip_to_track(&mut project, &v1, &video_asset, Some(4000), 0, 2000, 1.0).unwrap();
+
+        // Applying Bullet preset updates duration and prevents collision with c2
+        apply_speed_preset(&mut project, &c1, SpeedPreset::Bullet).unwrap();
+        let c1_end = project.tracks[0].clips[0].timeline_end_ms();
+        assert!(c1_end <= project.tracks[0].clips[1].timeline_start_ms);
+
+        // Reversed split preserves seamless source continuity across left/right
+        set_clip_reversed(&mut project, &c1, true).unwrap();
+        let split_at = c1_end / 2;
+        let (_left_id, right_id) = split_clip(&mut project, &c1, split_at).unwrap();
+        let left_clip = project.tracks[0].clips[0].clone();
+        let right_clip = project.tracks[0].clips[1].clone();
+        assert_eq!(right_clip.id, right_id);
+        assert!(left_clip.reversed && right_clip.reversed);
+        assert_eq!(left_clip.source_in_ms, right_clip.source_out_ms);
+
+        // Freeze frame splits & inserts still image without overlapping neighbors
+        let freeze_id = insert_freeze_frame(
+            &mut project,
+            &right_id,
+            right_clip.timeline_start_ms + 500,
+            "/tmp/freeze.png",
+            2000,
+        )
+        .unwrap();
+        let v_clips = &project.tracks[0].clips;
+        assert!(v_clips.iter().any(|c| c.id == freeze_id && c.timeline_duration_ms() == 2000));
+        for pair in v_clips.windows(2) {
+            assert!(pair[0].timeline_end_ms() <= pair[1].timeline_start_ms);
+        }
+        assert!(project.assets.iter().any(|a| a.is_still_image));
     }
 }

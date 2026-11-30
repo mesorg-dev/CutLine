@@ -58,6 +58,12 @@ pub enum CoreError {
     #[error("Clip speed ({0}) must be within 0.25..=4.0")]
     InvalidClipSpeed(f32),
 
+    #[error("Invalid speed ramp: {0}")]
+    InvalidSpeedRamp(String),
+
+    #[error("Invalid freeze frame: {0}")]
+    InvalidFreezeFrame(String),
+
     #[error("Split timestamp {split_at_ms}ms must fall strictly inside the clip")]
     InvalidSplitPoint { split_at_ms: u64 },
 

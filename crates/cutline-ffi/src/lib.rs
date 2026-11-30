@@ -7,17 +7,22 @@ use cutline_core::{
     add_clip_effect as core_add_clip_effect, add_clip_to_track,
     add_media_asset as core_add_media_asset, add_segment as core_add_segment,
     add_segment_to_timeline as core_add_segment_to_timeline, add_track as core_add_track,
+    apply_speed_preset as core_apply_speed_preset,
     clear_clip_transition_in as core_clear_clip_transition_in,
     clear_work_area as core_clear_work_area, core_version as core_crate_version, create_project,
     delete_clip as core_delete_clip, delete_keyframe as core_delete_keyframe,
     delete_segment as core_delete_segment, delete_track as core_delete_track, deserialize_project,
     duplicate_clip as core_duplicate_clip, evaluate_clip_at as core_evaluate_clip_at,
+    insert_freeze_frame as core_insert_freeze_frame,
+    map_clip_timeline_to_source_ms as core_map_clip_timeline_to_source_ms,
     move_clip as core_move_clip, parse_catalog_index, parse_effect_manifest,
     recommended_bitrate_kbps, remove_clip_effect as core_remove_clip_effect,
     reset_clip_transform as core_reset_clip_transform, serialize_project,
     set_asset_proxy_path as core_set_asset_proxy_path,
     set_asset_waveform_peaks as core_set_waveform,
-    set_clip_effect_param as core_set_clip_effect_param, set_clip_speed as core_set_clip_speed,
+    set_clip_effect_param as core_set_clip_effect_param,
+    set_clip_reversed as core_set_clip_reversed, set_clip_speed as core_set_clip_speed,
+    set_clip_speed_ramp as core_set_clip_speed_ramp,
     set_clip_transform as core_set_clip_transform,
     set_clip_transition_in as core_set_clip_transition_in,
     set_keyframe_easing as core_set_keyframe_easing, set_work_area as core_set_work_area,
@@ -28,8 +33,8 @@ use cutline_core::{
     ClipTransform, CoreError, EasingCurve, EditFeedback, EffectInstance, EffectKind,
     EffectManifest, EffectParamSpec, EvaluatedClipState, ExportConfig, ExportFormat, Keyframe,
     KeyframeTrack, MediaAsset, MediaKind, Project, ProjectHistory, ProxyConfig, ProxyQuality,
-    ProxyResolution, Resolution, ResolutionPresetSpec, TimelineClip, Track, TrackKind,
-    TransitionRef, TrimEdge, VideoCodec, WorkArea,
+    ProxyResolution, Resolution, ResolutionPresetSpec, SpeedPoint, SpeedPreset, TimelineClip,
+    Track, TrackKind, TransitionRef, TrimEdge, VideoCodec, WorkArea,
 };
 
 uniffi::setup_scaffolding!();
@@ -417,6 +422,7 @@ pub struct FfiMediaAsset {
     pub height: Option<u32>,
     pub fps: Option<f32>,
     pub waveform_peaks: Vec<f32>,
+    pub is_still_image: bool,
 }
 
 impl From<&MediaAsset> for FfiMediaAsset {
@@ -432,6 +438,7 @@ impl From<&MediaAsset> for FfiMediaAsset {
             height: asset.height,
             fps: asset.fps,
             waveform_peaks: asset.waveform_peaks.clone(),
+            is_still_image: asset.is_still_image,
         }
     }
 }
@@ -711,6 +718,53 @@ impl From<EvaluatedClipState> for FfiEvaluatedClipState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct FfiSpeedPoint {
+    pub source_progress: f32,
+    pub speed: f32,
+}
+
+impl From<&SpeedPoint> for FfiSpeedPoint {
+    fn from(value: &SpeedPoint) -> Self {
+        Self {
+            source_progress: value.source_progress,
+            speed: value.speed,
+        }
+    }
+}
+
+impl From<FfiSpeedPoint> for SpeedPoint {
+    fn from(value: FfiSpeedPoint) -> Self {
+        Self {
+            source_progress: value.source_progress,
+            speed: value.speed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiSpeedPreset {
+    Normal,
+    Montage,
+    Hero,
+    Bullet,
+    FlashIn,
+    FlashOut,
+}
+
+impl From<FfiSpeedPreset> for SpeedPreset {
+    fn from(value: FfiSpeedPreset) -> Self {
+        match value {
+            FfiSpeedPreset::Normal => Self::Normal,
+            FfiSpeedPreset::Montage => Self::Montage,
+            FfiSpeedPreset::Hero => Self::Hero,
+            FfiSpeedPreset::Bullet => Self::Bullet,
+            FfiSpeedPreset::FlashIn => Self::FlashIn,
+            FfiSpeedPreset::FlashOut => Self::FlashOut,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct FfiTimelineClip {
     pub id: String,
@@ -720,6 +774,8 @@ pub struct FfiTimelineClip {
     pub source_in_ms: u64,
     pub source_out_ms: u64,
     pub speed: f32,
+    pub speed_ramp: Option<Vec<FfiSpeedPoint>>,
+    pub reversed: bool,
     pub transition_in: Option<FfiTransitionRef>,
     pub effects: Vec<FfiEffectInstance>,
     pub transform: FfiClipTransform,
@@ -736,6 +792,11 @@ impl From<&TimelineClip> for FfiTimelineClip {
             source_in_ms: clip.source_in_ms,
             source_out_ms: clip.source_out_ms,
             speed: clip.speed,
+            speed_ramp: clip
+                .speed_ramp
+                .as_ref()
+                .map(|pts| pts.iter().map(Into::into).collect()),
+            reversed: clip.reversed,
             transition_in: clip.transition_in.as_ref().map(Into::into),
             effects: clip.effects.iter().map(Into::into).collect(),
             transform: clip.transform.into(),
@@ -1281,6 +1342,88 @@ impl EditorSession {
         guard.history.push_snapshot(snapshot);
         guard.timeline_revision = guard.timeline_revision.saturating_add(1);
         Ok(())
+    }
+
+    /// Sets or clears a piecewise velocity speed curve (`0.15..=8.0`) on a clip.
+    pub fn set_clip_speed_ramp(
+        &self,
+        clip_id: String,
+        points: Option<Vec<FfiSpeedPoint>>,
+        record_history: bool,
+    ) -> Result<(), FfiError> {
+        let mut guard = self.lock_inner();
+        let snapshot = if record_history {
+            Some(guard.project.clone())
+        } else {
+            None
+        };
+        let converted = points.map(|pts| pts.into_iter().map(Into::into).collect());
+        core_set_clip_speed_ramp(&mut guard.project, &clip_id, converted)?;
+        if let Some(snap) = snapshot {
+            guard.history.push_snapshot(snap);
+        }
+        guard.timeline_revision = guard.timeline_revision.saturating_add(1);
+        Ok(())
+    }
+
+    /// Applies a built-in velocity preset to a clip.
+    pub fn apply_speed_preset(
+        &self,
+        clip_id: String,
+        preset: FfiSpeedPreset,
+    ) -> Result<(), FfiError> {
+        let mut guard = self.lock_inner();
+        let snapshot = guard.project.clone();
+        core_apply_speed_preset(&mut guard.project, &clip_id, preset.into())?;
+        guard.history.push_snapshot(snapshot);
+        guard.timeline_revision = guard.timeline_revision.saturating_add(1);
+        Ok(())
+    }
+
+    /// Enables or disables reverse playback on a clip.
+    pub fn set_clip_reversed(&self, clip_id: String, reversed: bool) -> Result<(), FfiError> {
+        let mut guard = self.lock_inner();
+        let snapshot = guard.project.clone();
+        core_set_clip_reversed(&mut guard.project, &clip_id, reversed)?;
+        guard.history.push_snapshot(snapshot);
+        guard.timeline_revision = guard.timeline_revision.saturating_add(1);
+        Ok(())
+    }
+
+    /// Inserts a still-image freeze frame clip at `timeline_at_ms` and returns its new clip ID.
+    pub fn insert_freeze_frame(
+        &self,
+        clip_id: String,
+        timeline_at_ms: u64,
+        still_image_path: String,
+        duration_ms: u64,
+    ) -> Result<String, FfiError> {
+        let mut guard = self.lock_inner();
+        let snapshot = guard.project.clone();
+        let new_id = core_insert_freeze_frame(
+            &mut guard.project,
+            &clip_id,
+            timeline_at_ms,
+            still_image_path,
+            duration_ms,
+        )?;
+        guard.history.push_snapshot(snapshot);
+        guard.timeline_revision = guard.timeline_revision.saturating_add(1);
+        Ok(new_id)
+    }
+
+    /// Maps local timeline offset inside a clip into absolute source timestamp (ms).
+    pub fn map_clip_timeline_to_source_ms(
+        &self,
+        clip_id: String,
+        local_timeline_ms: u64,
+    ) -> Result<u64, FfiError> {
+        let guard = self.lock_inner();
+        Ok(core_map_clip_timeline_to_source_ms(
+            &guard.project,
+            &clip_id,
+            local_timeline_ms,
+        )?)
     }
 
     /// Deletes a clip from the timeline.

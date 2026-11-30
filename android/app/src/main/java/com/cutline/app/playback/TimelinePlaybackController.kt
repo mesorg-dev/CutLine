@@ -2,6 +2,7 @@ package com.cutline.app.playback
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
@@ -24,8 +25,10 @@ import com.cutline.app.effects.EffectsRepository
 import com.cutline.app.effects.InstalledEffectPackage
 import com.cutline.app.effects.toKeyframePointMap
 import com.cutline.app.logging.CutlineLogger
+import com.cutline.app.media.ClipTimeProcessor
 import com.cutline.app.media.PrerenderState
 import com.cutline.app.ui.timeline.KeyframeEvaluator
+import com.cutline.app.ui.timeline.TimeCurveMath
 import com.cutline.app.ui.timeline.TimelineMath
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -61,6 +64,10 @@ private data class ActiveClipRef(
     val sourcePosMs: Long,
     val timelineEndMs: Long,
     val mediaPath: String,
+    val effectiveSpeed: Float = clip.speed.coerceIn(0.25f, 4.0f),
+    val effectiveSourceInMs: Long = clip.sourceInMs.toLong(),
+    val effectiveSourceOutMs: Long = clip.sourceOutMs.toLong(),
+    val usingProcessedTimeFile: Boolean = false,
 )
 
 private data class ScrubRequest(
@@ -85,6 +92,7 @@ class TimelinePlaybackController(
     context: Context,
     private val scope: CoroutineScope,
     private val effectsRepository: EffectsRepository? = null,
+    private val clipTimeProcessor: ClipTimeProcessor? = null,
 ) {
     private val appContext: Context = context.applicationContext
 
@@ -463,8 +471,19 @@ class TimelinePlaybackController(
             }
 
             _isVideoVisible.value = true
+            if (activeVideo.asset.isStillImage) {
+                _videoSurfaceReady.value = false
+                primaryPlayer?.let {
+                    it.playWhenReady = false
+                    it.pause()
+                }
+                activeVideoKey = null
+                requestScrubPreview(newPlayheadMs, exactOnly = true)
+                return@runOnMain
+            }
+
             val key = clipKey(activeVideo)
-            val clipOffsetMs = (activeVideo.sourcePosMs - activeVideo.clip.sourceInMs.toLong()).coerceAtLeast(0L)
+            val clipOffsetMs = (activeVideo.sourcePosMs - activeVideo.effectiveSourceInMs).coerceAtLeast(0L)
 
             val currentPrimary = primaryPlayer
             val player = if (activeVideoKey == key && currentPrimary != null) {
@@ -618,9 +637,77 @@ class TimelinePlaybackController(
 
     private fun computeSourcePosMs(clip: FfiTimelineClip, playheadMs: Long): Long {
         val start = clip.timelineStartMs.toLong()
+        val localMs = (playheadMs - start).coerceAtLeast(0L)
+        val sourceSpan = (clip.sourceOutMs - clip.sourceInMs).toLong().coerceAtLeast(1L)
+        val offset = TimeCurveMath.mapTimelineToSourceOffsetMs(
+            localTimelineMs = localMs,
+            sourceSpanMs = sourceSpan,
+            constantSpeed = clip.speed,
+            ramp = clip.speedRamp,
+            reversed = clip.reversed,
+        )
+        return (clip.sourceInMs.toLong() + offset).coerceIn(clip.sourceInMs.toLong(), clip.sourceOutMs.toLong())
+    }
+
+    private fun buildVideoActiveRef(
+        track: FfiTrack,
+        clip: FfiTimelineClip,
+        nextClipOnTrack: FfiTimelineClip?,
+        asset: FfiMediaAsset,
+        timeMs: Long,
+    ): ActiveClipRef {
+        val start = clip.timelineStartMs.toLong()
+        val clipDur = clip.timelineDurationMs.toLong().coerceAtLeast(1L)
+        val end = start + clipDur
+        if (asset.isStillImage) {
+            return ActiveClipRef(
+                track = track,
+                clip = clip,
+                nextClipOnTrack = nextClipOnTrack,
+                asset = asset,
+                sourcePosMs = 0L,
+                timelineEndMs = end,
+                mediaPath = asset.sourcePath,
+                effectiveSpeed = 1.0f,
+                effectiveSourceInMs = 0L,
+                effectiveSourceOutMs = clipDur,
+                usingProcessedTimeFile = false,
+            )
+        }
+        val processedFile = clipTimeProcessor?.resolveReadyFile(clip, asset)
+        if (processedFile != null) {
+            val localMs = (timeMs - start).coerceIn(0L, (clipDur - 1L).coerceAtLeast(0L))
+            return ActiveClipRef(
+                track = track,
+                clip = clip,
+                nextClipOnTrack = nextClipOnTrack,
+                asset = asset,
+                sourcePosMs = localMs,
+                timelineEndMs = end,
+                mediaPath = processedFile.absolutePath,
+                effectiveSpeed = 1.0f,
+                effectiveSourceInMs = 0L,
+                effectiveSourceOutMs = clipDur,
+                usingProcessedTimeFile = true,
+            )
+        }
         val safeSpeed = if (clip.speed.isFinite()) clip.speed.coerceIn(0.25f, 4.0f) else 1.0f
-        return clip.sourceInMs.toLong() +
-            ((playheadMs - start) * safeSpeed.toDouble()).roundToLong()
+        return ActiveClipRef(
+            track = track,
+            clip = clip,
+            nextClipOnTrack = nextClipOnTrack,
+            asset = asset,
+            sourcePosMs = computeSourcePosMs(clip, timeMs).coerceIn(
+                clip.sourceInMs.toLong(),
+                (clip.sourceOutMs.toLong() - 1L).coerceAtLeast(clip.sourceInMs.toLong()),
+            ),
+            timelineEndMs = end,
+            mediaPath = resolveVideoPath(asset),
+            effectiveSpeed = safeSpeed,
+            effectiveSourceInMs = clip.sourceInMs.toLong(),
+            effectiveSourceOutMs = clip.sourceOutMs.toLong(),
+            usingProcessedTimeFile = false,
+        )
     }
 
     private fun clipKey(ref: ActiveClipRef): String {
@@ -638,7 +725,7 @@ class TimelinePlaybackController(
             hasLiveTransform = hasLiveXform,
             hasLiveTransformKeyframes = hasLiveXformKf,
         )
-        return "${ref.clip.id}:${ref.mediaPath}:${ref.clip.sourceInMs}:${ref.clip.sourceOutMs}:$fxSig"
+        return "${ref.clip.id}:${ref.mediaPath}:${ref.effectiveSourceInMs}:${ref.effectiveSourceOutMs}:$fxSig"
     }
 
     private fun findActiveVideoClip(timeMs: Long): ActiveClipRef? {
@@ -653,18 +740,13 @@ class TimelinePlaybackController(
                 val end = start + clip.timelineDurationMs.toLong()
                 if (timeMs in start until end) {
                     val asset = assetsById[clip.assetId] ?: continue
-                    val sourcePosMs = computeSourcePosMs(clip, timeMs)
-                    if (sourcePosMs < clip.sourceOutMs.toLong()) {
-                        return ActiveClipRef(
-                            track = track,
-                            clip = clip,
-                            nextClipOnTrack = sorted.getOrNull(idx + 1),
-                            asset = asset,
-                            sourcePosMs = sourcePosMs,
-                            timelineEndMs = end,
-                            mediaPath = resolveVideoPath(asset),
-                        )
-                    }
+                    return buildVideoActiveRef(
+                        track = track,
+                        clip = clip,
+                        nextClipOnTrack = sorted.getOrNull(idx + 1),
+                        asset = asset,
+                        timeMs = timeMs,
+                    )
                 }
             }
         }
@@ -695,14 +777,12 @@ class TimelinePlaybackController(
         val clip = bestClip ?: return null
         val track = bestTrack ?: return null
         val asset = assetsById[clip.assetId] ?: return null
-        return ActiveClipRef(
+        return buildVideoActiveRef(
             track = track,
             clip = clip,
             nextClipOnTrack = bestNextClip,
             asset = asset,
-            sourcePosMs = clip.sourceInMs.toLong(),
-            timelineEndMs = clip.timelineStartMs.toLong() + clip.timelineDurationMs.toLong(),
-            mediaPath = resolveVideoPath(asset),
+            timeMs = clip.timelineStartMs.toLong(),
         )
     }
 
@@ -779,6 +859,14 @@ class TimelinePlaybackController(
         frameCache.get(key)?.let { return it }
 
         return withContext(Dispatchers.IO) {
+            if (!isReleased && sourcePath.endsWith(".png", ignoreCase = true) && File(sourcePath).exists()) {
+                val bmp = runCatching { BitmapFactory.decodeFile(sourcePath) }.getOrNull()
+                if (bmp != null && bmp.width > 0 && bmp.height > 0) {
+                    val out = if (exact) bmp else scaleBitmap(bmp, 480)
+                    frameCache.put(key, out)
+                    return@withContext out
+                }
+            }
             retrieverMutex.withLock {
                 if (isReleased || !File(sourcePath).exists()) return@withLock null
                 try {
@@ -900,9 +988,24 @@ class TimelinePlaybackController(
         }
 
         _isVideoVisible.value = true
+        if (activeVideo.asset.isStillImage) {
+            _videoSurfaceReady.value = false
+            primaryPlayer?.let {
+                it.playWhenReady = false
+                it.pause()
+            }
+            activeVideoKey = null
+            requestScrubPreview(timeMs, exactOnly = true)
+            val timeToEndMs = activeVideo.timelineEndMs - timeMs
+            if (timeToEndMs <= PRE_CUE_LOOKAHEAD_MS) {
+                preCueNextVideo(afterTimeMs = activeVideo.timelineEndMs)
+            }
+            return
+        }
+
         val key = clipKey(activeVideo)
-        val clipOffsetMs = (activeVideo.sourcePosMs - activeVideo.clip.sourceInMs.toLong()).coerceAtLeast(0L)
-        val speed = activeVideo.clip.speed.coerceIn(0.25f, 4.0f)
+        val clipOffsetMs = (activeVideo.sourcePosMs - activeVideo.effectiveSourceInMs).coerceAtLeast(0L)
+        val speed = activeVideo.effectiveSpeed
         val muted = activeVideo.track.muted
 
         if (activeVideoKey != key) {
@@ -951,12 +1054,13 @@ class TimelinePlaybackController(
         seekParameters: SeekParameters,
     ): ExoPlayer? {
         if (isReleased) return null
-        if (!File(activeVideo.mediaPath).exists()) {
-            CutlineLogger.w("ExoPlayer", "Media file missing: ${activeVideo.mediaPath}")
+        if (activeVideo.asset.isStillImage || !File(activeVideo.mediaPath).exists()) {
+            if (!File(activeVideo.mediaPath).exists()) {
+                CutlineLogger.w("ExoPlayer", "Media file missing: ${activeVideo.mediaPath}")
+            }
             return null
         }
-        val rawSpeed = activeVideo.clip.speed
-        val speed = if (rawSpeed.isFinite()) rawSpeed.coerceIn(0.25f, 4.0f) else 1.0f
+        val speed = activeVideo.effectiveSpeed
         val muted = activeVideo.track.muted
 
         val currentStandby = standbyPlayer
@@ -996,11 +1100,16 @@ class TimelinePlaybackController(
 
         val item = buildClippedMediaItem(
             path = activeVideo.mediaPath,
-            sourceInMs = activeVideo.clip.sourceInMs.toLong(),
-            sourceOutMs = activeVideo.clip.sourceOutMs.toLong(),
+            sourceInMs = activeVideo.effectiveSourceInMs,
+            sourceOutMs = activeVideo.effectiveSourceOutMs,
         )
+        val clipForEffects = if (activeVideo.usingProcessedTimeFile) {
+            activeVideo.clip.copy(speed = 1.0f)
+        } else {
+            activeVideo.clip
+        }
         val clipEffects = EffectChainBuilder.buildClipEffects(
-            clip = activeVideo.clip,
+            clip = clipForEffects,
             nextClipOnTrack = activeVideo.nextClipOnTrack,
             installedPackages = installedEffects,
             liveParamsOverride = liveEffectParams,
@@ -1025,7 +1134,7 @@ class TimelinePlaybackController(
     private fun preCueNextVideo(afterTimeMs: Long) {
         if (isReleased) return
         val next = findNextVideoClip(afterTimeMs) ?: return
-        if (!File(next.mediaPath).exists()) return
+        if (next.asset.isStillImage || !File(next.mediaPath).exists()) return
         val nextKey = clipKey(next)
         if (nextKey == activeVideoKey || nextKey == standbyVideoKey) return
 
@@ -1035,8 +1144,13 @@ class TimelinePlaybackController(
             standby.pause()
             standby.setVideoSurface(null)
             standby.setSeekParameters(SeekParameters.DEFAULT)
+            val clipForEffects = if (next.usingProcessedTimeFile) {
+                next.clip.copy(speed = 1.0f)
+            } else {
+                next.clip
+            }
             val clipEffects = EffectChainBuilder.buildClipEffects(
-                clip = next.clip,
+                clip = clipForEffects,
                 nextClipOnTrack = next.nextClipOnTrack,
                 installedPackages = installedEffects,
                 liveParamsOverride = liveEffectParams,
@@ -1046,10 +1160,10 @@ class TimelinePlaybackController(
             standby.setVideoEffects(clipEffects)
             val item = buildClippedMediaItem(
                 path = next.mediaPath,
-                sourceInMs = next.clip.sourceInMs.toLong(),
-                sourceOutMs = next.clip.sourceOutMs.toLong(),
+                sourceInMs = next.effectiveSourceInMs,
+                sourceOutMs = next.effectiveSourceOutMs,
             )
-            val speed = if (next.clip.speed.isFinite()) next.clip.speed.coerceIn(0.25f, 4.0f) else 1.0f
+            val speed = next.effectiveSpeed
             standby.setMediaItem(item)
             standby.playbackParameters = PlaybackParameters(speed)
             standby.volume = if (next.track.muted) 0f else 1f

@@ -34,6 +34,8 @@ class ExportConfigTest {
                 sourceInMs = 0uL,
                 sourceOutMs = 5000uL,
                 speed = 1.0f,
+                speedRamp = null,
+                reversed = false,
                 transitionIn = null,
                 effects = emptyList(),
                 transform = FfiClipTransform(0f, 0f, 1f, 0f, 1f),
@@ -52,6 +54,7 @@ class ExportConfigTest {
             height = 1920u,
             fps = 60f,
             waveformPeaks = emptyList(),
+            isStillImage = false,
         )
         return FfiTimelineSnapshot(
             meta = FfiProjectMeta(

@@ -174,6 +174,7 @@ class ExportEngine(
     context: Context,
     private val scope: CoroutineScope,
     private val effectsRepository: EffectsRepository,
+    private val clipTimeProcessor: ClipTimeProcessor? = null,
 ) {
     private val appContext: Context = context.applicationContext
     private val exportsDir: File = File(appContext.cacheDir, "exports").apply {
@@ -257,6 +258,7 @@ class ExportEngine(
                         projectFps = spec.fps,
                         allowEmptyTimeline = false,
                         installedEffects = installedEffects,
+                        processedFileResolver = { c, a -> clipTimeProcessor?.resolveReadyFile(c, a) },
                     )
                 }
             }

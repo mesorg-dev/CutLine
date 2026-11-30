@@ -13,6 +13,10 @@ use crate::models::{
     MIN_CLIP_SPEED, MIN_EDIT_CLIP_SPEED,
 };
 use crate::project::{now_epoch_ms, validate_proxy_config};
+use crate::speed::{
+    map_timeline_to_source_offset_ms, normalize_speed_points, split_speed_ramp_at, SpeedPoint,
+    SpeedPreset, MAX_FREEZE_DURATION_MS, MAX_SPEED_RAMP, MIN_FREEZE_DURATION_MS, MIN_SPEED_RAMP,
+};
 
 pub const MAX_HISTORY_STEPS: usize = 50;
 pub const MIN_TRANSITION_DURATION_MS: u64 = 50;
@@ -231,6 +235,7 @@ pub fn add_media_asset(
         height,
         fps,
         waveform_peaks,
+        is_still_image: false,
     });
     project.meta.updated_at_ms = now_epoch_ms();
     id
@@ -375,6 +380,8 @@ pub fn add_clip_to_track(
         source_in_ms,
         source_out_ms,
         speed,
+        speed_ramp: None,
+        reversed: false,
         transition_in: None,
         effects: Vec::new(),
         transform: ClipTransform::default(),
@@ -484,9 +491,17 @@ pub fn trim_clip(
         .map(|a| a.duration_ms)
         .ok_or_else(|| CoreError::AssetNotFound(clip_snapshot.asset_id.clone()))?;
 
-    let speed = clip_snapshot
-        .speed
-        .clamp(MIN_CLIP_SPEED, MAX_CLIP_SPEED) as f64;
+    let speed = if clip_snapshot.speed_ramp.is_some() {
+        let span = clip_snapshot
+            .source_out_ms
+            .saturating_sub(clip_snapshot.source_in_ms) as f64;
+        let dur = clip_snapshot.timeline_duration_ms().max(1) as f64;
+        (span / dur).clamp(MIN_SPEED_RAMP as f64, MAX_SPEED_RAMP as f64)
+    } else {
+        clip_snapshot
+            .speed
+            .clamp(MIN_CLIP_SPEED, MAX_CLIP_SPEED) as f64
+    };
     let old_start = clip_snapshot.timeline_start_ms;
     let old_end = clip_snapshot.timeline_end_ms();
 
@@ -906,14 +921,27 @@ pub fn split_clip(
         return Err(CoreError::InvalidSplitPoint { split_at_ms });
     }
 
-    let speed = clip.speed.clamp(MIN_CLIP_SPEED, MAX_CLIP_SPEED) as f64;
+    let source_span = clip.source_out_ms.saturating_sub(clip.source_in_ms);
     let offset_tl_ms = split_at_ms - clip_start;
-    let offset_src_ms = ((offset_tl_ms as f64) * speed).round() as u64;
-    let split_source_ms = clip.source_in_ms.saturating_add(offset_src_ms);
+    let mapped_offset = map_timeline_to_source_offset_ms(
+        offset_tl_ms,
+        source_span,
+        clip.speed,
+        clip.speed_ramp.as_deref(),
+        false,
+    );
+    let split_source_ms = if clip.reversed {
+        clip.source_out_ms.saturating_sub(mapped_offset)
+    } else {
+        clip.source_in_ms.saturating_add(mapped_offset)
+    };
 
     if split_source_ms <= clip.source_in_ms || split_source_ms >= clip.source_out_ms {
         return Err(CoreError::InvalidSplitPoint { split_at_ms });
     }
+
+    let split_frac = (mapped_offset as f32 / source_span.max(1) as f32).clamp(0.01, 0.99);
+    let (left_ramp, right_ramp) = split_speed_ramp_at(clip.speed_ramp.as_deref(), split_frac);
 
     let left_id = clip.id.clone();
     let right_id = Uuid::new_v4().to_string();
@@ -951,8 +979,16 @@ pub fn split_clip(
         }
     }
 
+    let (left_in, left_out, right_in, right_out) = if clip.reversed {
+        (split_source_ms, clip.source_out_ms, clip.source_in_ms, split_source_ms)
+    } else {
+        (clip.source_in_ms, split_source_ms, split_source_ms, clip.source_out_ms)
+    };
+
     let mut left_clip = TimelineClip {
-        source_out_ms: split_source_ms,
+        source_in_ms: left_in,
+        source_out_ms: left_out,
+        speed_ramp: left_ramp,
         keyframes: left_keyframes,
         ..clip.clone()
     };
@@ -960,13 +996,16 @@ pub fn split_clip(
     if let Some(tr) = left_clip.transition_in.as_mut() {
         tr.duration_ms = clamp_transition_duration_ms(left_dur, tr.duration_ms);
     }
+    let right_start = left_clip.timeline_end_ms().max(split_at_ms);
     let right_clip = TimelineClip {
         id: right_id.clone(),
         asset_id: clip.asset_id,
-        timeline_start_ms: split_at_ms,
-        source_in_ms: split_source_ms,
-        source_out_ms: clip.source_out_ms,
+        timeline_start_ms: right_start,
+        source_in_ms: right_in,
+        source_out_ms: right_out,
         speed: clip.speed,
+        speed_ramp: right_ramp,
+        reversed: clip.reversed,
         transition_in: None,
         effects: clip.effects,
         transform: clip.transform,
@@ -976,6 +1015,7 @@ pub fn split_clip(
     let track = &mut project.tracks[track_idx];
     track.clips[clip_idx] = left_clip;
     track.clips.insert(clip_idx + 1, right_clip);
+    ripple_track_after_clip(track, clip_idx + 1);
     project.meta.updated_at_ms = now_epoch_ms();
 
     Ok((left_id, right_id))
@@ -1021,6 +1061,8 @@ pub fn duplicate_clip(project: &mut Project, clip_id: &str) -> Result<String, Co
         source_in_ms: original.source_in_ms,
         source_out_ms: original.source_out_ms,
         speed: original.speed,
+        speed_ramp: original.speed_ramp,
+        reversed: original.reversed,
         transition_in: None,
         effects: original.effects,
         transform: original.transform,
@@ -1054,6 +1096,7 @@ pub fn set_clip_speed(project: &mut Project, clip_id: &str, speed: f32) -> Resul
         .ok_or_else(|| CoreError::ClipNotFound(clip_id.to_string()))?;
 
     track.clips[clip_idx].speed = speed;
+    track.clips[clip_idx].speed_ramp = None;
     let new_dur = track.clips[clip_idx].timeline_duration_ms();
     if let Some(tr) = track.clips[clip_idx].transition_in.as_mut() {
         tr.duration_ms = clamp_transition_duration_ms(new_dur, tr.duration_ms);
@@ -1070,6 +1113,245 @@ pub fn set_clip_speed(project: &mut Project, clip_id: &str, speed: f32) -> Resul
 
     project.meta.updated_at_ms = now_epoch_ms();
     Ok(())
+}
+
+fn ripple_track_after_clip(track: &mut Track, clip_idx: usize) {
+    let mut prev_end = track.clips[clip_idx].timeline_end_ms();
+    for next in track.clips.iter_mut().skip(clip_idx + 1) {
+        if next.timeline_start_ms < prev_end {
+            next.timeline_start_ms = prev_end;
+        }
+        prev_end = next.timeline_end_ms();
+    }
+}
+
+/// Sets or clears a piecewise speed ramp (`0.15..=8.0`) on a clip and ripples subsequent clips forward if needed.
+pub fn set_clip_speed_ramp(
+    project: &mut Project,
+    clip_id: &str,
+    points: Option<Vec<SpeedPoint>>,
+) -> Result<(), CoreError> {
+    let validated = match points {
+        None => None,
+        Some(raw) => {
+            if raw.len() < 2 {
+                return Err(CoreError::InvalidSpeedRamp(
+                    "Speed ramp requires at least 2 control points".to_string(),
+                ));
+            }
+            for pt in &raw {
+                if !pt.source_progress.is_finite() || !(0.0..=1.0).contains(&pt.source_progress) {
+                    return Err(CoreError::InvalidSpeedRamp(format!(
+                        "Point source_progress {} must be within 0.0..=1.0",
+                        pt.source_progress
+                    )));
+                }
+                if !pt.speed.is_finite() || !(MIN_SPEED_RAMP..=MAX_SPEED_RAMP).contains(&pt.speed) {
+                    return Err(CoreError::InvalidSpeedRamp(format!(
+                        "Point speed {} must be within 0.15..=8.0",
+                        pt.speed
+                    )));
+                }
+            }
+            let normalized = normalize_speed_points(&raw).ok_or_else(|| {
+                CoreError::InvalidSpeedRamp("Speed ramp must span at least 2 distinct positions".to_string())
+            })?;
+            Some(normalized)
+        }
+    };
+
+    let (track_idx, _) = find_clip_location(project, clip_id)?;
+    if project.tracks[track_idx].locked {
+        return Err(CoreError::TrackLocked(project.tracks[track_idx].id.clone()));
+    }
+
+    let track = &mut project.tracks[track_idx];
+    track.clips.sort_by_key(|c| c.timeline_start_ms);
+    let clip_idx = track
+        .clips
+        .iter()
+        .position(|c| c.id == clip_id)
+        .ok_or_else(|| CoreError::ClipNotFound(clip_id.to_string()))?;
+
+    track.clips[clip_idx].speed_ramp = validated;
+    let new_dur = track.clips[clip_idx].timeline_duration_ms();
+    if let Some(tr) = track.clips[clip_idx].transition_in.as_mut() {
+        tr.duration_ms = clamp_transition_duration_ms(new_dur, tr.duration_ms);
+    }
+    ripple_track_after_clip(track, clip_idx);
+    project.meta.updated_at_ms = now_epoch_ms();
+    Ok(())
+}
+
+/// Applies a built-in velocity [`SpeedPreset`] to a clip (`Normal` resets constant speed to `1.0x`).
+pub fn apply_speed_preset(
+    project: &mut Project,
+    clip_id: &str,
+    preset: SpeedPreset,
+) -> Result<(), CoreError> {
+    if preset == SpeedPreset::Normal {
+        return set_clip_speed(project, clip_id, 1.0);
+    }
+    set_clip_speed_ramp(project, clip_id, preset.to_points())
+}
+
+/// Toggles reverse playback on a clip.
+pub fn set_clip_reversed(
+    project: &mut Project,
+    clip_id: &str,
+    reversed: bool,
+) -> Result<(), CoreError> {
+    let (track_idx, clip_idx) = find_clip_location(project, clip_id)?;
+    if project.tracks[track_idx].locked {
+        return Err(CoreError::TrackLocked(project.tracks[track_idx].id.clone()));
+    }
+    project.tracks[track_idx].clips[clip_idx].reversed = reversed;
+    project.meta.updated_at_ms = now_epoch_ms();
+    Ok(())
+}
+
+/// Inserts a still-image freeze frame clip into `clip_id` at `timeline_at_ms`, splitting if strictly inside
+/// and rippling subsequent clips forward by `duration_ms` without collisions. Returns the freeze clip ID.
+pub fn insert_freeze_frame(
+    project: &mut Project,
+    clip_id: &str,
+    timeline_at_ms: u64,
+    still_image_path: impl Into<String>,
+    duration_ms: u64,
+) -> Result<String, CoreError> {
+    let image_path = still_image_path.into();
+    if image_path.trim().is_empty() {
+        return Err(CoreError::InvalidFreezeFrame(
+            "Still image path must not be empty".to_string(),
+        ));
+    }
+    if !(MIN_FREEZE_DURATION_MS..=MAX_FREEZE_DURATION_MS).contains(&duration_ms) {
+        return Err(CoreError::InvalidFreezeFrame(format!(
+            "Freeze duration {duration_ms}ms must be within {MIN_FREEZE_DURATION_MS}..={MAX_FREEZE_DURATION_MS}"
+        )));
+    }
+
+    let (track_idx, clip_idx) = find_clip_location(project, clip_id)?;
+    if project.tracks[track_idx].locked {
+        return Err(CoreError::TrackLocked(project.tracks[track_idx].id.clone()));
+    }
+    if project.tracks[track_idx].kind != TrackKind::Video {
+        return Err(CoreError::InvalidFreezeFrame(
+            "Freeze frame requires a video clip".to_string(),
+        ));
+    }
+
+    let orig_clip = project.tracks[track_idx].clips[clip_idx].clone();
+    let clip_start = orig_clip.timeline_start_ms;
+    let clip_end = orig_clip.timeline_end_ms();
+    if timeline_at_ms < clip_start || timeline_at_ms > clip_end {
+        return Err(CoreError::InvalidFreezeFrame(format!(
+            "Freeze position {timeline_at_ms}ms must fall within [{clip_start}..={clip_end}]"
+        )));
+    }
+
+    let orig_asset = project
+        .assets
+        .iter()
+        .find(|a| a.id == orig_clip.asset_id)
+        .cloned()
+        .ok_or_else(|| CoreError::AssetNotFound(orig_clip.asset_id.clone()))?;
+
+    let freeze_asset_id = Uuid::new_v4().to_string();
+    project.assets.push(MediaAsset {
+        id: freeze_asset_id.clone(),
+        kind: MediaKind::Video,
+        display_name: format!("{} (стоп-кадр)", orig_asset.display_name),
+        source_path: image_path,
+        proxy_path: None,
+        duration_ms,
+        width: orig_asset.width,
+        height: orig_asset.height,
+        fps: orig_asset.fps,
+        waveform_peaks: Vec::new(),
+        is_still_image: true,
+    });
+
+    let min_dur = frame_duration_ms(project.meta.fps);
+    let can_split = timeline_at_ms >= clip_start.saturating_add(min_dur)
+        && timeline_at_ms <= clip_end.saturating_sub(min_dur);
+
+    let insert_start_ms = if can_split {
+        let (_left_id, right_id) = split_clip(project, clip_id, timeline_at_ms)?;
+        let track = &mut project.tracks[track_idx];
+        let left_end = track
+            .clips
+            .iter()
+            .find(|c| c.id == clip_id)
+            .map(TimelineClip::timeline_end_ms)
+            .unwrap_or(timeline_at_ms);
+        for c in track.clips.iter_mut() {
+            if c.id == right_id || (c.timeline_start_ms >= left_end && c.id != clip_id) {
+                c.timeline_start_ms = c.timeline_start_ms.saturating_add(duration_ms);
+            }
+        }
+        left_end
+    } else if timeline_at_ms.saturating_sub(clip_start) <= clip_end.saturating_sub(timeline_at_ms) {
+        let track = &mut project.tracks[track_idx];
+        for c in track.clips.iter_mut() {
+            if c.timeline_start_ms >= clip_start {
+                c.timeline_start_ms = c.timeline_start_ms.saturating_add(duration_ms);
+            }
+        }
+        clip_start
+    } else {
+        let track = &mut project.tracks[track_idx];
+        for c in track.clips.iter_mut() {
+            if c.timeline_start_ms >= clip_end {
+                c.timeline_start_ms = c.timeline_start_ms.saturating_add(duration_ms);
+            }
+        }
+        clip_end
+    };
+
+    let freeze_clip_id = Uuid::new_v4().to_string();
+    let freeze_clip = TimelineClip {
+        id: freeze_clip_id.clone(),
+        asset_id: freeze_asset_id,
+        timeline_start_ms: insert_start_ms,
+        source_in_ms: 0,
+        source_out_ms: duration_ms,
+        speed: 1.0,
+        speed_ramp: None,
+        reversed: false,
+        transition_in: None,
+        effects: orig_clip.effects,
+        transform: orig_clip.transform,
+        keyframes: Vec::new(),
+    };
+
+    let track = &mut project.tracks[track_idx];
+    track.clips.push(freeze_clip);
+    track.clips.sort_by_key(|c| c.timeline_start_ms);
+    if let Some(freeze_idx) = track.clips.iter().position(|c| c.id == freeze_clip_id) {
+        ripple_track_after_clip(track, freeze_idx);
+    }
+    project.meta.updated_at_ms = now_epoch_ms();
+    Ok(freeze_clip_id)
+}
+
+/// Maps local timeline timestamp inside `clip_id` into absolute source asset timestamp (ms).
+pub fn map_clip_timeline_to_source_ms(
+    project: &Project,
+    clip_id: &str,
+    local_timeline_ms: u64,
+) -> Result<u64, CoreError> {
+    let (track_idx, clip_idx) = find_clip_location(project, clip_id)?;
+    let clip = &project.tracks[track_idx].clips[clip_idx];
+    let source_span = clip.source_out_ms.saturating_sub(clip.source_in_ms);
+    let offset = map_timeline_to_source_offset_ms(
+        local_timeline_ms,
+        source_span,
+        clip.speed,
+        clip.speed_ramp.as_deref(),
+        clip.reversed,
+    );
+    Ok(clip.source_in_ms.saturating_add(offset))
 }
 
 /// Sets the timeline pre-render / loop work area after validating `end_ms > start_ms`.

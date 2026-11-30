@@ -54,6 +54,8 @@ sealed interface PlannedVideoSegment {
         val speed: Float,
         val segmentSourceOffsetMs: Long = 0L,
         val nextClipOnTrack: FfiTimelineClip? = null,
+        val isStillImage: Boolean = false,
+        val usingProcessedTimeFile: Boolean = false,
     ) : PlannedVideoSegment
 }
 
@@ -103,6 +105,7 @@ object CompositionBuilder {
         rangeEndMs: Long,
         useProxies: Boolean,
         hasAudioTrack: (String) -> Boolean,
+        processedFileResolver: ((FfiTimelineClip, FfiMediaAsset) -> File?)? = null,
     ): TimelineCompositionPlan {
         val safeStart = rangeStartMs.coerceAtLeast(0L)
         val safeEnd = rangeEndMs.coerceAtLeast(safeStart)
@@ -134,6 +137,7 @@ object CompositionBuilder {
             areaStartMs = safeStart,
             areaEndMs = safeEnd,
             useProxies = useProxies,
+            processedFileResolver = processedFileResolver,
         )
 
         val audioCandidateTracks = buildList {
@@ -172,6 +176,7 @@ object CompositionBuilder {
         areaStartMs: Long,
         areaEndMs: Long,
         useProxies: Boolean,
+        processedFileResolver: ((FfiTimelineClip, FfiMediaAsset) -> File?)? = null,
     ): List<PlannedVideoSegment> {
         val safeStart = areaStartMs.coerceAtLeast(0L)
         val safeEnd = areaEndMs.coerceAtLeast(safeStart)
@@ -203,17 +208,44 @@ object CompositionBuilder {
                 )
             }
 
+            val processedFile = if (!asset.isStillImage) {
+                processedFileResolver?.invoke(clip, asset)
+            } else {
+                null
+            }
             val rawSpeed = clip.speed
-            val speed = if (rawSpeed.isFinite()) rawSpeed.coerceIn(0.25f, 4.0f) else 1.0f
-            val assetDuration = asset.durationMs.toLong().coerceAtLeast(2L)
-            val srcInBase = clip.sourceInMs.toLong().coerceIn(0L, assetDuration - 1L)
-            val segOffsetSourceMs = ((segStart - clipStart) * speed.toDouble()).roundToLong().coerceAtLeast(0L)
-            val srcStartMs = (srcInBase + segOffsetSourceMs)
-                .coerceIn(0L, assetDuration - 1L)
-            val srcEndMs = (srcInBase + ((segEnd - clipStart) * speed.toDouble()).roundToLong())
-                .coerceIn(srcStartMs + 1L, assetDuration)
+            val baseSpeed = if (rawSpeed.isFinite()) rawSpeed.coerceIn(0.25f, 4.0f) else 1.0f
+            val mediaPath: String
+            val speed: Float
+            val segOffsetSourceMs: Long
+            val srcStartMs: Long
+            val srcEndMs: Long
+            val usingProcessed = processedFile != null && processedFile.exists()
 
-            val mediaPath = resolveEffectiveMediaPath(asset, useProxies)
+            if (asset.isStillImage) {
+                mediaPath = asset.sourcePath
+                speed = 1.0f
+                segOffsetSourceMs = (segStart - clipStart).coerceAtLeast(0L)
+                srcStartMs = 0L
+                srcEndMs = segDur.coerceAtLeast(1L)
+            } else if (usingProcessed && processedFile != null) {
+                mediaPath = processedFile.absolutePath
+                speed = 1.0f
+                segOffsetSourceMs = (segStart - clipStart).coerceAtLeast(0L)
+                srcStartMs = segOffsetSourceMs
+                srcEndMs = (segEnd - clipStart).coerceAtLeast(srcStartMs + 1L)
+            } else {
+                mediaPath = resolveEffectiveMediaPath(asset, useProxies)
+                speed = baseSpeed
+                val assetDuration = asset.durationMs.toLong().coerceAtLeast(2L)
+                val srcInBase = clip.sourceInMs.toLong().coerceIn(0L, assetDuration - 1L)
+                segOffsetSourceMs = ((segStart - clipStart) * speed.toDouble()).roundToLong().coerceAtLeast(0L)
+                srcStartMs = (srcInBase + segOffsetSourceMs)
+                    .coerceIn(0L, assetDuration - 1L)
+                srcEndMs = (srcInBase + ((segEnd - clipStart) * speed.toDouble()).roundToLong())
+                    .coerceIn(srcStartMs + 1L, assetDuration)
+            }
+
             val nextClip = sorted.getOrNull(clipIndex + 1)
             result.add(
                 PlannedVideoSegment.VideoClip(
@@ -227,6 +259,8 @@ object CompositionBuilder {
                     speed = speed,
                     segmentSourceOffsetMs = segOffsetSourceMs,
                     nextClipOnTrack = nextClip,
+                    isStillImage = asset.isStillImage,
+                    usingProcessedTimeFile = usingProcessed,
                 ),
             )
             cursorMs = segEnd
@@ -335,6 +369,7 @@ object CompositionBuilder {
         projectFps: Int,
         allowEmptyTimeline: Boolean = false,
         installedEffects: Map<String, InstalledEffectPackage> = emptyMap(),
+        processedFileResolver: ((FfiTimelineClip, FfiMediaAsset) -> File?)? = null,
         extraVideoEffectsProvider: (PlannedVideoSegment.VideoClip) -> List<Effect> = { seg ->
             if (installedEffects.isEmpty()) {
                 emptyList()
@@ -356,6 +391,7 @@ object CompositionBuilder {
             rangeEndMs = areaEndMs,
             useProxies = useProxies,
             hasAudioTrack = { path -> probeHasAudioTrack(path, audioPresenceCache) },
+            processedFileResolver = processedFileResolver,
         )
 
         if (!allowEmptyTimeline && !plan.hasRealClips) {
@@ -404,16 +440,6 @@ object CompositionBuilder {
                         continue
                     }
 
-                    val mediaItem = MediaItem.Builder()
-                        .setUri(Uri.fromFile(file))
-                        .setClippingConfiguration(
-                            MediaItem.ClippingConfiguration.Builder()
-                                .setStartPositionMs(segment.sourceStartMs)
-                                .setEndPositionMs(segment.sourceEndMs)
-                                .build(),
-                        )
-                        .build()
-
                     val videoEffects = mutableListOf<Effect>(
                         Presentation.createForWidthAndHeight(
                             safeW,
@@ -426,11 +452,34 @@ object CompositionBuilder {
                         videoEffects.add(SpeedChangeEffect(segment.speed))
                     }
 
-                    val edited = EditedMediaItem.Builder(mediaItem)
-                        .setRemoveAudio(true)
-                        .setRemoveVideo(false)
-                        .setEffects(Effects(emptyList(), videoEffects))
-                        .build()
+                    val edited = if (segment.isStillImage) {
+                        val imageItem = MediaItem.Builder()
+                            .setUri(Uri.fromFile(file))
+                            .setMimeType(MimeTypes.IMAGE_PNG)
+                            .build()
+                        EditedMediaItem.Builder(imageItem)
+                            .setDurationUs(segment.durationMs.coerceAtLeast(1L) * 1000L)
+                            .setFrameRate(safeFps)
+                            .setRemoveAudio(true)
+                            .setRemoveVideo(false)
+                            .setEffects(Effects(emptyList(), videoEffects))
+                            .build()
+                    } else {
+                        val mediaItem = MediaItem.Builder()
+                            .setUri(Uri.fromFile(file))
+                            .setClippingConfiguration(
+                                MediaItem.ClippingConfiguration.Builder()
+                                    .setStartPositionMs(segment.sourceStartMs)
+                                    .setEndPositionMs(segment.sourceEndMs)
+                                    .build(),
+                            )
+                            .build()
+                        EditedMediaItem.Builder(mediaItem)
+                            .setRemoveAudio(true)
+                            .setRemoveVideo(false)
+                            .setEffects(Effects(emptyList(), videoEffects))
+                            .build()
+                    }
                     videoBuilder.addItem(edited)
                 }
             }
