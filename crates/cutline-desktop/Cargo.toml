@@ -11,6 +11,9 @@ cutline-audio = { path = "../cutline-audio" }
 eframe = { version = "0.37", default-features = false, features = ["wgpu", "default_fonts", "clipboard", "links", "accesskit"] }
 egui_extras = { version = "0.37" }
 wgpu = "30"
+naga = "30"
+pollster = "1.0"
+bytemuck = { version = "1", features = ["derive"] }
 rfd = "0.18"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
 directories = "6.0"

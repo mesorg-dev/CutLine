@@ -1035,12 +1035,15 @@ dependencies = [
 name = "cutline-desktop"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "cutline-audio",
  "cutline-core",
  "directories",
  "eframe",
  "egui_extras",
  "image",
+ "naga",
+ "pollster",
  "reqwest",
  "rfd",
  "rodio",

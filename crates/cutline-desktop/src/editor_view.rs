@@ -6,17 +6,20 @@ use cutline_core::{
     add_clip_to_track, add_media_asset, add_segment, add_segment_to_timeline, delete_clip,
     frame_duration_ms, map_clip_timeline_to_source_ms, quantize_to_frame, set_asset_proxy_path,
     set_asset_waveform_peaks, split_clip, total_timeline_duration_ms, EffectKind, MediaKind,
-    Project, ProjectHistory, TrackKind,
+    Project, ProjectHistory, TimelineClip, TrackKind,
 };
 use eframe::egui::{
     self, Align, Color32, ColorImage, CornerRadius, Key, Layout, RichText, Stroke, TextureHandle,
     TextureOptions, Vec2,
 };
+use eframe::egui_wgpu::RenderState;
 
 use crate::audio_player::AudioPlaybackManager;
 use crate::effects_store::EffectsStore;
+use crate::export_dialog::ExportDialog;
 use crate::inspector_pane::InspectorPane;
-use crate::media::{FrameCache, MediaEvent, MediaJob, MediaWorker};
+use crate::media::{DecodedFrame, FrameCache, MediaEvent, MediaJob, MediaWorker};
+use crate::renderer::WgpuFrameRenderer;
 use crate::storage::save_project_to_path;
 use crate::theme::{
     ACCENT, BG_CANVAS, BORDER_SUBTLE, DANGER, SURFACE_CARD, SURFACE_PANEL, SURFACE_RAISED,
@@ -67,6 +70,9 @@ pub struct EditorView {
     media_worker: MediaWorker,
     frame_cache: FrameCache,
     preview_texture: Option<TextureHandle>,
+    wgpu_render_state: Option<RenderState>,
+    wgpu_renderer: Option<WgpuFrameRenderer>,
+    preview_wgpu_tex_id: Option<egui::TextureId>,
     last_requested_frame: Option<(String, u64)>,
     asset_thumbnails: HashMap<String, Vec<TextureHandle>>,
 
@@ -74,15 +80,24 @@ pub struct EditorView {
     effects_store: EffectsStore,
     timeline_pane: TimelinePane,
     inspector_pane: InspectorPane,
+    export_dialog: ExportDialog,
 
     status_notice: Option<String>,
-    export_notice_open: bool,
 }
 
 impl EditorView {
-    pub fn new(project: Project, project_path: PathBuf, ctx: egui::Context) -> Self {
+    pub fn new(
+        project: Project,
+        project_path: PathBuf,
+        ctx: egui::Context,
+        wgpu_render_state: Option<RenderState>,
+    ) -> Self {
         let selected_asset_id = project.assets.first().map(|a| a.id.clone());
         let beat_asset_id = project.beats.source_asset_id.clone();
+        let wgpu_renderer = wgpu_render_state
+            .as_ref()
+            .map(|rs| WgpuFrameRenderer::new(rs.device.clone(), rs.queue.clone()));
+        let export_dialog = ExportDialog::new(project.export_defaults);
 
         Self {
             project,
@@ -104,14 +119,17 @@ impl EditorView {
             media_worker: MediaWorker::new(ctx),
             frame_cache: FrameCache::new(64),
             preview_texture: None,
+            wgpu_render_state,
+            wgpu_renderer,
+            preview_wgpu_tex_id: None,
             last_requested_frame: None,
             asset_thumbnails: HashMap::new(),
             audio_player: AudioPlaybackManager::new(),
             effects_store: EffectsStore::new(),
             timeline_pane: TimelinePane::new(),
             inspector_pane: InspectorPane::new(),
+            export_dialog,
             status_notice: None,
-            export_notice_open: false,
         }
     }
 
@@ -181,7 +199,8 @@ impl EditorView {
                         .fill(ACCENT)
                         .corner_radius(CornerRadius::same(6));
                         if ui.add(export_btn).clicked() {
-                            self.export_notice_open = true;
+                            self.export_dialog
+                                .open_with_defaults(self.project.export_defaults);
                         }
                     });
                 });
@@ -303,16 +322,12 @@ impl EditorView {
                 self.preview_pane_ui(ui, &ctx);
             });
 
-        if self.export_notice_open {
-            egui::Window::new("Экспорт (Этап D3)")
-                .open(&mut self.export_notice_open)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .show(&ctx, |ui| {
-                    ui.label("Финальный wgpu-рендер и экспорт в MP4/MKV будут добавлены на этапе D3.");
-                });
-        }
+        self.export_dialog.ui(
+            &ctx,
+            &self.project,
+            &self.media_worker.backend_snapshot(),
+            &self.effects_store.installed,
+        );
 
         action
     }
@@ -671,7 +686,14 @@ impl EditorView {
         let painter = ui.painter_at(canvas_outer);
         painter.rect_filled(preview_rect, 4.0, Color32::BLACK);
 
-        if let Some(tex) = &self.preview_texture {
+        if let Some(tex_id) = self.preview_wgpu_tex_id {
+            painter.image(
+                tex_id,
+                preview_rect,
+                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        } else if let Some(tex) = &self.preview_texture {
             painter.image(
                 tex.id(),
                 preview_rect,
@@ -726,7 +748,7 @@ impl EditorView {
     }
 
     fn request_active_preview_frame(&mut self, ctx: &egui::Context) {
-        let mut found = None;
+        let mut found: Option<(TimelineClip, String, u64)> = None;
         for track in &self.project.tracks {
             if track.kind != TrackKind::Video || track.muted {
                 continue;
@@ -753,7 +775,11 @@ impl EditorView {
                         } else {
                             asset.source_path.clone()
                         };
-                        found = Some((path, quantize_to_frame(source_ms, self.project.meta.fps)));
+                        found = Some((
+                            clip.clone(),
+                            path,
+                            quantize_to_frame(source_ms, self.project.meta.fps),
+                        ));
                         break;
                     }
                 }
@@ -763,17 +789,14 @@ impl EditorView {
             }
         }
 
-        let Some((path, bucket_ms)) = found else {
+        let Some((clip, path, bucket_ms)) = found else {
+            self.preview_wgpu_tex_id = None;
             return;
         };
 
         if let Some(frame) = self.frame_cache.get(&path, bucket_ms).cloned() {
-            let img = ColorImage::from_rgba_unmultiplied(
-                [frame.width as usize, frame.height as usize],
-                &frame.rgba,
-            );
-            self.preview_texture =
-                Some(ctx.load_texture("preview_frame", img, TextureOptions::LINEAR));
+            let local_ms = self.playhead_ms.saturating_sub(clip.timeline_start_ms);
+            self.render_frame_to_preview(ctx, &frame, Some(&clip), local_ms);
             return;
         }
 
@@ -786,6 +809,58 @@ impl EditorView {
                 960,
             );
         }
+    }
+
+    fn render_frame_to_preview(
+        &mut self,
+        ctx: &egui::Context,
+        frame: &DecodedFrame,
+        clip: Option<&TimelineClip>,
+        local_ms: u64,
+    ) {
+        if let (Some(renderer), Some(rs)) = (&mut self.wgpu_renderer, &self.wgpu_render_state) {
+            let proj_w = self.project.meta.resolution.width.clamp(16, 1280);
+            let proj_h = self.project.meta.resolution.height.clamp(16, 1280);
+            let _ = renderer.render_clip_frame(
+                &frame.rgba,
+                frame.width,
+                frame.height,
+                proj_w,
+                proj_h,
+                clip,
+                local_ms,
+                &self.effects_store.installed,
+            );
+            if let Some(view) = renderer.last_output_view() {
+                let mut egui_renderer = rs.renderer.write();
+                match self.preview_wgpu_tex_id {
+                    Some(id) => {
+                        egui_renderer.update_egui_texture_from_wgpu_texture(
+                            &rs.device,
+                            view,
+                            wgpu::FilterMode::Linear,
+                            id,
+                        );
+                    }
+                    None => {
+                        let id = egui_renderer.register_native_texture(
+                            &rs.device,
+                            view,
+                            wgpu::FilterMode::Linear,
+                        );
+                        self.preview_wgpu_tex_id = Some(id);
+                    }
+                }
+                return;
+            }
+        }
+
+        let img = ColorImage::from_rgba_unmultiplied(
+            [frame.width as usize, frame.height as usize],
+            &frame.rgba,
+        );
+        self.preview_texture =
+            Some(ctx.load_texture("preview_frame", img, TextureOptions::LINEAR));
     }
 
     fn poll_background(&mut self, ctx: &egui::Context) {
@@ -849,12 +924,6 @@ impl EditorView {
                     bucket_ms,
                     frame,
                 } => {
-                    let img = ColorImage::from_rgba_unmultiplied(
-                        [frame.width as usize, frame.height as usize],
-                        &frame.rgba,
-                    );
-                    self.preview_texture =
-                        Some(ctx.load_texture("preview_frame", img, TextureOptions::LINEAR));
                     self.frame_cache.insert(path, bucket_ms, frame);
                 }
                 MediaEvent::ThumbnailsReady { asset_id, frames } => {

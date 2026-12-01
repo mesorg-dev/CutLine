@@ -16,7 +16,6 @@ pub const CATALOG_BASE_URL: &str =
 #[derive(Debug, Clone)]
 pub struct InstalledEffect {
     pub manifest: EffectManifest,
-    #[allow(dead_code)]
     pub wgsl_source: String,
 }
 
@@ -141,6 +140,8 @@ impl EffectsStore {
                     .map_err(|e| format!("HTTP ошибка shader.wgsl: {e}"))?
                     .text()
                     .map_err(|e| format!("Ошибка текста shader.wgsl: {e}"))?;
+
+                crate::renderer::validate_catalog_wgsl(&wgsl_source)?;
 
                 let pkg_dir = effects_dir().join(&id);
                 fs::create_dir_all(&pkg_dir)

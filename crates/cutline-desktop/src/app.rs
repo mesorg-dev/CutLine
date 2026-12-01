@@ -1,4 +1,5 @@
 use eframe::egui;
+use eframe::egui_wgpu::RenderState;
 
 use crate::editor_view::{EditorAction, EditorView};
 use crate::projects_view::{ProjectsAction, ProjectsView};
@@ -12,6 +13,7 @@ enum AppScreen {
 pub struct CutlineApp {
     screen: AppScreen,
     projects_view: ProjectsView,
+    wgpu_render_state: Option<RenderState>,
 }
 
 impl CutlineApp {
@@ -23,6 +25,7 @@ impl CutlineApp {
         Self {
             screen: AppScreen::Projects,
             projects_view: ProjectsView::new(),
+            wgpu_render_state: cc.wgpu_render_state.clone(),
         }
     }
 }
@@ -33,7 +36,12 @@ impl eframe::App for CutlineApp {
         match &mut self.screen {
             AppScreen::Projects => {
                 if let ProjectsAction::OpenProject { project, path } = self.projects_view.ui(ui) {
-                    self.screen = AppScreen::Editor(Box::new(EditorView::new(*project, path, ctx)));
+                    self.screen = AppScreen::Editor(Box::new(EditorView::new(
+                        *project,
+                        path,
+                        ctx,
+                        self.wgpu_render_state.clone(),
+                    )));
                 }
             }
             AppScreen::Editor(editor) => {

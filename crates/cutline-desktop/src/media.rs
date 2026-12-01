@@ -678,6 +678,10 @@ impl MediaWorker {
         self.backend.lock().unwrap().is_available()
     }
 
+    pub fn backend_snapshot(&self) -> FfmpegCliBackend {
+        self.backend.lock().unwrap().clone()
+    }
+
     pub fn set_ffmpeg_dir(&self, dir: &Path) -> bool {
         self.backend.lock().unwrap().set_custom_dir(dir)
     }
