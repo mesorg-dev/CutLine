@@ -74,6 +74,7 @@ pub struct EditorView {
     wgpu_renderer: Option<WgpuFrameRenderer>,
     preview_wgpu_tex_id: Option<egui::TextureId>,
     last_requested_frame: Option<(String, u64)>,
+    last_rendered_key: Option<(String, u64, String, u64, u64)>,
     asset_thumbnails: HashMap<String, Vec<TextureHandle>>,
 
     audio_player: AudioPlaybackManager,
@@ -123,6 +124,7 @@ impl EditorView {
             wgpu_renderer,
             preview_wgpu_tex_id: None,
             last_requested_frame: None,
+            last_rendered_key: None,
             asset_thumbnails: HashMap::new(),
             audio_player: AudioPlaybackManager::new(),
             effects_store: EffectsStore::new(),
@@ -791,12 +793,32 @@ impl EditorView {
 
         let Some((clip, path, bucket_ms)) = found else {
             self.preview_wgpu_tex_id = None;
+            self.last_rendered_key = None;
             return;
         };
 
-        if let Some(frame) = self.frame_cache.get(&path, bucket_ms).cloned() {
-            let local_ms = self.playhead_ms.saturating_sub(clip.timeline_start_ms);
+        let local_ms = self.playhead_ms.saturating_sub(clip.timeline_start_ms);
+        let render_key = (
+            path.clone(),
+            bucket_ms,
+            clip.id.clone(),
+            self.project.meta.updated_at_ms,
+            if clip.keyframes.is_empty() && clip.transition_in.is_none() {
+                0
+            } else {
+                quantize_to_frame(local_ms, self.project.meta.fps)
+            },
+        );
+
+        if self.last_rendered_key.as_ref() == Some(&render_key)
+            && (self.preview_wgpu_tex_id.is_some() || self.preview_texture.is_some())
+        {
+            return;
+        }
+
+        if let Some(frame) = self.frame_cache.get(&path, bucket_ms) {
             self.render_frame_to_preview(ctx, &frame, Some(&clip), local_ms);
+            self.last_rendered_key = Some(render_key);
             return;
         }
 
@@ -991,7 +1013,7 @@ impl EditorView {
             }
         }
         self.last_frame_instant = Some(now);
-        ctx.request_repaint();
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {

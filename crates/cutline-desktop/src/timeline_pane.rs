@@ -43,6 +43,8 @@ pub struct TimelinePane {
     drag_mode: DragMode,
     transition_popup_clip_id: Option<String>,
     pub last_snap_ms: Option<u64>,
+    cached_beats_key: (usize, u32, u64),
+    cached_beats: Vec<cutline_audio::BeatMarker>,
 }
 
 impl TimelinePane {
@@ -53,6 +55,8 @@ impl TimelinePane {
             drag_mode: DragMode::None,
             transition_popup_clip_id: None,
             last_snap_ms: None,
+            cached_beats_key: (0, 0, 0),
+            cached_beats: Vec::new(),
         }
     }
 
@@ -133,6 +137,16 @@ impl TimelinePane {
             ruler_rect.max,
         );
 
+        let beats_key = (
+            project.beats.raw_beats.len(),
+            project.beats.sensitivity.to_bits(),
+            project.beats.min_interval_ms,
+        );
+        if self.cached_beats_key != beats_key {
+            self.cached_beats_key = beats_key;
+            self.cached_beats = project.beats.active_beats();
+        }
+
         let painter = ui.painter_at(ruler_rect);
         painter.rect_filled(ruler_rect, 0.0, SURFACE_PANEL);
         painter.line_segment(
@@ -143,7 +157,7 @@ impl TimelinePane {
             Stroke::new(1.0, BORDER_SUBTLE),
         );
 
-        self.draw_ruler(&painter, ruler_tracks_rect, project, total_ms);
+        self.draw_ruler(&painter, ruler_tracks_rect, total_ms);
 
         // Scrubbing on ruler
         if ruler_resp.drag_started() || ruler_resp.clicked() {
@@ -584,13 +598,7 @@ impl TimelinePane {
         }
     }
 
-    fn draw_ruler(
-        &self,
-        painter: &Painter,
-        rect: Rect,
-        project: &Project,
-        total_ms: u64,
-    ) {
+    fn draw_ruler(&self, painter: &Painter, rect: Rect, total_ms: u64) {
         let step_ms = if self.px_per_sec >= 120.0 {
             500_u64
         } else if self.px_per_sec >= 40.0 {
@@ -622,7 +630,7 @@ impl TimelinePane {
         }
 
         // Beat markers on ruler
-        for beat in project.beats.active_beats() {
+        for beat in &self.cached_beats {
             let x = self.ms_to_x(beat.time_ms, rect.left());
             if x >= rect.left() && x <= rect.right() {
                 let h = 6.0 + beat.strength.clamp(0.0, 1.0) * 8.0;

@@ -267,7 +267,7 @@ impl MediaBackend for FfmpegCliBackend {
                 "-f",
                 "image2pipe",
                 "-vcodec",
-                "png",
+                "bmp",
                 "-",
             ])
             .stdout(Stdio::piped())
@@ -275,22 +275,22 @@ impl MediaBackend for FfmpegCliBackend {
             .spawn()
             .map_err(|e| format!("Ошибка запуска ffmpeg: {e}"))?;
 
-        let mut png_bytes = Vec::new();
+        let mut img_bytes = Vec::new();
         if let Some(mut stdout) = child.stdout.take() {
             stdout
-                .read_to_end(&mut png_bytes)
+                .read_to_end(&mut img_bytes)
                 .map_err(|e| format!("Ошибка чтения кадра: {e}"))?;
         }
 
         let status = child
             .wait()
             .map_err(|e| format!("Ошибка ожидания ffmpeg: {e}"))?;
-        if !status.success() || png_bytes.is_empty() {
+        if !status.success() || img_bytes.is_empty() {
             return Err("Не удалось извлечь кадр через ffmpeg".to_string());
         }
 
-        let img = image::load_from_memory_with_format(&png_bytes, image::ImageFormat::Png)
-            .map_err(|e| format!("Ошибка декодирования PNG кадра: {e}"))?
+        let img = image::load_from_memory_with_format(&img_bytes, image::ImageFormat::Bmp)
+            .map_err(|e| format!("Ошибка декодирования BMP кадра: {e}"))?
             .to_rgba8();
         let (width, height) = img.dimensions();
         Ok(DecodedFrame {
@@ -429,7 +429,7 @@ fn parse_ffprobe_rate(rate: &str) -> Option<f32> {
 pub struct FrameCache {
     capacity: usize,
     order: VecDeque<(String, u64)>,
-    map: HashMap<(String, u64), DecodedFrame>,
+    map: HashMap<(String, u64), Arc<DecodedFrame>>,
 }
 
 impl FrameCache {
@@ -441,12 +441,12 @@ impl FrameCache {
         }
     }
 
-    pub fn get(&mut self, path: &str, bucket_ms: u64) -> Option<&DecodedFrame> {
+    pub fn get(&mut self, path: &str, bucket_ms: u64) -> Option<Arc<DecodedFrame>> {
         let key = (path.to_string(), bucket_ms);
         if self.map.contains_key(&key) {
             self.order.retain(|k| k != &key);
             self.order.push_back(key.clone());
-            self.map.get(&key)
+            self.map.get(&key).cloned()
         } else {
             None
         }
@@ -462,7 +462,7 @@ impl FrameCache {
             }
         }
         self.order.push_back(key.clone());
-        self.map.insert(key, frame);
+        self.map.insert(key, Arc::new(frame));
     }
 }
 
