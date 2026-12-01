@@ -1,9 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod audio_player;
+mod editor_view;
+mod effects_store;
+mod inspector_pane;
+mod media;
 mod projects_view;
 mod storage;
 mod theme;
+mod timeline_pane;
 
 use std::fs;
 use std::sync::Arc;
@@ -64,12 +70,6 @@ fn build_wgpu_configuration() -> WgpuConfiguration {
         });
     }
     config
-}
-
-#[allow(dead_code)]
-fn _stage_d2_reserved_deps() {
-    let _ = std::any::type_name::<reqwest::blocking::Client>();
-    let _ = std::any::type_name::<rodio::MixerDeviceSink>();
 }
 
 fn main() -> eframe::Result {
