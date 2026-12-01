@@ -184,7 +184,11 @@ impl WgpuFrameRenderer {
     /// Creates a standalone offscreen wgpu renderer (used by background export).
     pub fn new_headless() -> Result<Self, String> {
         let mut inst_desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        inst_desc.backends = wgpu::Backends::DX12 | wgpu::Backends::VULKAN | wgpu::Backends::GL;
+        inst_desc.backends = if cfg!(target_os = "windows") {
+            wgpu::Backends::DX12
+        } else {
+            wgpu::Backends::DX12 | wgpu::Backends::VULKAN | wgpu::Backends::GL
+        };
         let instance = wgpu::Instance::new(inst_desc);
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,

@@ -49,11 +49,25 @@ fn install_panic_hook() {
     }));
 }
 
+fn select_safe_wgpu_backends() -> wgpu::Backends {
+    if cfg!(target_os = "windows") {
+        // Probe DX12 first without initializing Vulkan, avoiding crashes in third-party
+        // Vulkan capture layers (e.g. TikTok LIVE Studio / OBS graphics-hook64.dll).
+        let mut dx12_desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        dx12_desc.backends = wgpu::Backends::DX12;
+        let dx12_instance = wgpu::Instance::new(dx12_desc);
+        if !pollster::block_on(dx12_instance.enumerate_adapters(wgpu::Backends::DX12)).is_empty() {
+            return wgpu::Backends::DX12;
+        }
+    }
+    wgpu::Backends::DX12 | wgpu::Backends::GL | wgpu::Backends::VULKAN
+}
+
 fn build_wgpu_configuration() -> WgpuConfiguration {
     let mut config = WgpuConfiguration::default();
+    let backends = select_safe_wgpu_backends();
     if let WgpuSetup::CreateNew(ref mut create_new) = config.wgpu_setup {
-        create_new.instance_descriptor.backends =
-            wgpu::Backends::DX12 | wgpu::Backends::VULKAN | wgpu::Backends::GL;
+        create_new.instance_descriptor.backends = backends;
         create_new.device_descriptor = Arc::new(|adapter| {
             let adapter_limits = adapter.limits();
             let fallback_limits = wgpu::Limits::downlevel_webgl2_defaults();
