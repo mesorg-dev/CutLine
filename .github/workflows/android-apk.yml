@@ -38,10 +38,10 @@ jobs:
           tool: cargo-ndk
 
       - name: Run Rust workspace tests
-        run: cargo test --workspace
+        run: cargo test -p cutline-core -p cutline-audio -p cutline-ffi
 
       - name: Run Rust clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy -p cutline-core -p cutline-audio -p cutline-ffi --all-targets -- -D warnings
 
       - name: Set up Android SDK & NDK
         run: |

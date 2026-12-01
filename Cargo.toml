@@ -4,6 +4,7 @@ members = [
     "crates/cutline-core",
     "crates/cutline-audio",
     "crates/cutline-ffi",
+    "crates/cutline-desktop",
 ]
 
 [workspace.package]

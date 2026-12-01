@@ -1,0 +1,48 @@
+name: Windows Desktop
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows-desktop:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Rust tests
+        run: cargo test -p cutline-core -p cutline-audio -p cutline-desktop
+
+      - name: Run Rust clippy
+        run: cargo clippy -p cutline-desktop --all-targets -- -D warnings
+
+      - name: Build cutline-desktop (release)
+        run: cargo build --release -p cutline-desktop
+
+      - name: Package Windows executable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/cutline-desktop.exe dist/cutline-desktop.exe
+          Compress-Archive -Path dist/cutline-desktop.exe -DestinationPath cutline-windows-x64.zip -Force
+
+      - name: Upload Windows Desktop artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cutline-windows-x64
+          path: cutline-windows-x64.zip
+          if-no-files-found: error
